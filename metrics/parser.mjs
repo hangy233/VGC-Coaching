@@ -28,22 +28,49 @@ export function normalizeRoomId(value) {
   return room.toLowerCase().replace(/-[a-z0-9]+pw$/, '');
 }
 
-export function analyzeBattle({roomId, username, teamId, team = [], events = [], parentId = null, metadata = {}} = {}) {
+/** Only the private recipient can supply a missing own name. A side ID alone is shared by every game. */
+export function resolveBattlePlayers(events, username) {
+  const account = id(username);
+  const players = {p1: null, p2: null};
+  const names = {p1: new Set(), p2: new Set()};
+  let privateSide = null, privateName = null, privateConflict = false;
+  for (const event of events) {
+    if (event?.type === 'player') {
+      const [side, name] = event.data || [];
+      if (Object.hasOwn(players, side) && id(name)) {
+        names[side].add(id(name));
+        players[side] = text(name);
+      }
+    }
+    const side = event?.type === 'request' ? event.request?.side : null;
+    if (!side) continue; // Waiting frames may omit the side entirely.
+    if (!Object.hasOwn(players, side.id) || (privateSide && privateSide !== side.id)) privateConflict = true;
+    privateSide = side.id;
+    if (side.name && String(side.name).trim()) {
+      if (!account || id(side.name) !== account) privateConflict = true;
+      else privateName = text(side.name);
+    }
+  }
+  const publicSides = Object.keys(names).filter(side => names[side].has(account));
+  const candidate = publicSides.length === 1 ? publicSides[0] : privateName ? privateSide : null;
+  if (privateSide && names[privateSide]?.size && !names[privateSide].has(account)) privateConflict = true;
+  if (candidate && privateSide && candidate !== privateSide) privateConflict = true;
+  const reassigned = names.p1.size > 1 || names.p2.size > 1 || [...names.p1].some(name => names.p2.has(name));
+  const ownSide = account && candidate && !privateConflict && publicSides.length <= 1 && names[candidate]?.size <= 1 ? candidate : null;
+  if (ownSide && !players[ownSide] && privateName) players[ownSide] = privateName;
+  return {players, ownSide, ambiguous: privateConflict || reassigned};
+}
+
+export function analyzeBattle({roomId, username, teamId, team = [], events = [], priorIdentities = [], parentId = null, metadata = {}} = {}) {
   const warnings = new Set();
   const warn = message => warnings.add(message);
-  const players = {p1: null, p2: null};
-  let ownSide = null;
-  for (const event of events) {
-    // An empty player event means the player left; it does not erase identity.
-    if (event?.type === 'player' && ['p1', 'p2'].includes(event.data?.[0]) && id(event.data[1])) players[event.data[0]] = text(event.data[1]);
+  const identity = resolveBattlePlayers(events, username);
+  if (priorIdentities.length && resolveBattlePlayers([...priorIdentities, ...events], username).ambiguous) {
+    identity.ambiguous = true;
+    identity.ownSide = null;
   }
-  for (const [side, name] of Object.entries(players)) if (name && id(name) === id(username)) ownSide = side;
-  for (const event of events) {
-    const side = event?.type === 'request' ? event.request?.side : null;
-    if (!side || !['p1', 'p2'].includes(side.id)) continue;
-    if (ownSide && ownSide !== side.id) warn('Private request side conflicts with the named player; request selection was ignored.');
-    else if (!ownSide && (!side.name || id(side.name) === id(username))) ownSide = side.id;
-  }
+  const {players, ownSide} = identity;
+  if (identity.ambiguous) warn('Player identity is ambiguous across public announcements or private requests.');
   if (!ownSide) warn('Own player side is unknown; personal metrics cannot be attributed.');
 
   const actors = [], appearances = [], active = new Map(), lastAppearance = new Map(), leadSlots = new Set();

@@ -13,6 +13,8 @@ Use the maintained [Codex CLI runner](isolated/README.md) and [battle workflow](
 
 Authorization must identify the account, approved exact team, number of BO3s, model profile and any replay, timer, pondering or emergency permissions. Analysis, credentials and qualification grant no extra battles, roster changes, authentication, publication or Git operations.
 
+For named battle-partner practice, bind the other Showdown account and invitation direction in both the native session and the one-set runner scope. For an incoming invitation, hold `START_SEARCH` until `battle_status.incomingChallenge` matches the authorized opponent, receiving account and M-C BO3 format. Release the gate once through the owned runner. See the [battle-partner walkthrough](README.md#play-against-the-agent-as-your-battle-partner).
+
 For preview, decisions and replay review, read the complete maintained [matchup skill](skills/champions-mc-matchups/SKILL.md) and [BO3 cycle](skills/champions-mc-matchups/references/headless-battle-cycle.md). Use the [team-building skill](skills/champions-mc-teambuilding/SKILL.md) for roster work; reading it does not authorize changing the pinned six.
 
 Before every search:

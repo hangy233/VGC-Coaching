@@ -35,7 +35,7 @@ needs genuine complete saved native evidence supplied by its manager. An old men
 replay summary or successful report cannot substitute for that evidence.
 
 Use a fresh output directory. Actual generation consumes subscription usage.
-Each saved case retains its original 40-second model window. Main qualification
+The standard qualification gives each saved case a fresh 40-second model window. Main qualification
 needs actual selected-provider generation, model-requested calculators, complete
 paired simulation, range endpoint coverage and sequential retained context.
 Shadow qualification needs actual frozen research, normal completion, immediate
@@ -43,6 +43,25 @@ fresh-request preemption and confirmed cleanup. Additional journal checks enforc
 the combined three calculator invocations and one native trajectory per case.
 Partial/refused work remains partial/refused. Technical qualification establishes
 no tactical score guarantee.
+
+For a cold-start timing check after a missed preview, add
+`--first-preview-timing cache/manager/preview-timing-source.json` to either
+launch mode. This is an opt-in, single-generation check. The private source file
+contains the archived `parentId`, `archivedSessionId`, `requestDigest` of the
+failed preview, and the SHA-256 of its complete `isolated-model-trace.json` in
+`traceSha256`. The launcher reads the native trace from
+`cache/bo3-runs/<parentId>/isolated-model-trace.json` and verifies the full
+model packet, current guidance, original tool manifest and both team sheets.
+The archived session ID serves only to verify the historical wire hash.
+
+The check uses a fresh retained CLI thread, the selected provider and a
+separate calculation-only MCP child. The budget comes from the original
+provider deadline minus its recorded start time. The original clock stays in
+the model packet. The launcher records the authenticated model result, actual
+tool returns and time of the local legal choice in `first-preview-timing.json`.
+A missed deadline or incomplete timing proof stops that launch before live
+control. A pass documents one sample. Without this option, the launcher
+reports the short-preview timing as `not-tested`.
 
 A new approved roster may have no historical requests. The default admission
 still requires the saved reference team and live team to match. To use genuine
@@ -92,11 +111,19 @@ The session file has version, sessionId, packed-team teamId, account and teamFil
 The scope matches that identity and contains the user's authorization, version,
 `maxSets:1`, `allowSearch:true`, `allowGenerationProbe:true`, `manualReady:true`,
 `allowPonder:true`, explicit replay preservation and manual-forfeit permission.
-Normal control policy:
+Set `"continueAfterModelTimeout": true` in this one-set scope to let the
+same controller resume automatically after a model deadline. The setting
+defaults to false and is recorded in `startup-adoption.json` before search.
+This example uses extended preview clock acquisition.
 
 ```json
 {"enabled":true,"forfeitIfStuck":false,"emergencyDefaultChoice":true,"planningMs":45000,"previewPlanningMs":60000,"unknownClockMs":20000,"safetyMarginMs":5000}
 ```
+
+An explicit standard preview policy can use an unknown-clock budget up to
+30,000 ms when the timer policy is off. The extended 60,000 ms preview requires
+20,000 ms. A request keeps its original clock and commit reserve. A shorter
+observed turn or bank deadline still applies.
 
 Paths stay inside the workspace and cannot traverse links. Stored credentials
 supply no additional battle allowance. The exact packed team is validated from
@@ -141,6 +168,13 @@ no credential, controller lease, source token or private watch suffix. Alert
 creation must succeed before startup; a later write failure is reported on the
 stream. The file grants no action authority. Use the retained owner and the
 existing explicit recovery/forfeit authorization to contain the current set.
+
+With timeout continuation enabled, the controller waits for the next fresh
+preview, turn or replacement after confirming that the expired model call
+settled before staging or sending a choice. It rechecks the owner, request,
+protection and original clock before authoring. A readiness request, an
+uncertain send or an ownership mismatch returns control to the manager. The
+expired request remains spent and the configured native watchdog stays active.
 
 During attention only, the runner checks fresh native ownership at one-second
 intervals. A verified same-session lease change retires the old runner and its

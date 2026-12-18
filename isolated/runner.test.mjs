@@ -66,8 +66,8 @@ function workflowFixture({priorComplete = true, preflightReady = true, stateChan
     }
     throw new Error('Unexpected fixture operation');
   }};
-  const createController = config => ({async initialize() {calls.push({op: 'controller-initialize', configKeys: Object.keys(config),manualReady:config.manualReady});}, async runSet() {
-    calls.push({op: 'controller-run'}); ended = true; return runResult ?? {status: 'review-required', parentId: PARENT, officialResult: {type: 'win'}};
+  const createController = config => ({async initialize() {calls.push({op: 'controller-initialize', configKeys: Object.keys(config),manualReady:config.manualReady});}, async runSet(options) {
+    calls.push({op: 'controller-run',options}); ended = true; return runResult ?? {status: 'review-required', parentId: PARENT, officialResult: {type: 'win'}};
   }});
   return {operator, createController, calls, args: {operator, createController, identity: identity(), scope: scope(), ownTeamText: 'fixture team',decisionProvider:{kind:'codex-cli',model:'gpt-6.1-sol',reasoningEffort:'low',callDecision:()=>assert.fail('Workflow fixture never generates')},contextMode:'session', onEvidence: async () => {}, runId, verifyPolicy: () => ({verified: true, skillVersion: GUIDANCE_VERSION, skillSha256: GUIDANCE_SHA}), qualifyCodex:async()=>({qualified:true,requestedModel:'gpt-6.1-sol',reasoningEffort:'low',providerKind:'codex-cli',authenticationMethod:'chatgpt',generationObserved:true,savedPositionQualified:true,decisionMode:'model-tools',modelToolWorkflowQualified:true,modelRequestedMcpQualified:true,pairedSimulationQualified:true,liveObservedSimulationQualified:true,rangeWorkflowQualified:true,teamId:TEAM,contextMode:'session',sessionContinuityQualified:true})}};
 }
@@ -86,6 +86,72 @@ function botExcludedWorkflow({confirmed=true,serverAllowLadderBots=false,request
   f.operator.dispatch=async query=>{const response=await dispatch(query);if(query.name==='battle_set_matchmaking_policy')requested=true;return response;};
   return {...f,current};
 }
+
+test('timeout continuation is scoped to the current set and defaults off for existing scopes',async()=>{
+  for(const configured of [undefined,false,true]){
+    const f=workflowFixture();
+    if(configured!==undefined)f.args.scope.continueAfterModelTimeout=configured;
+    assert.equal(validateScopeConfiguration(f.args.scope,identity()).continueAfterModelTimeout,configured===true);
+    await runBattleWorkflow(f.args);
+    assert.deepEqual(f.calls.find(q=>q.op==='controller-run').options,{continueAfterModelTimeout:configured===true});
+  }
+  for(const invalid of ['true',1,null]){
+    assert.throws(()=>validateScopeConfiguration({...scope(),continueAfterModelTimeout:invalid},identity()),{code:'configuration'});
+  }
+});
+
+test('a named challenge requires the exact same opponent at each gate and carries that opponent to the native start', async () => {
+  let actual = 'trainingfoe';
+  const f = workflowFixture({stateChange: state => { state.challengeOpponent = actual; }});
+  f.args.scope.challengeOpponent = 'trainingfoe';
+  assert.equal(validateScopeConfiguration(f.args.scope, identity()).challengeOpponent, actual);
+  for (const invalid of ['Training Foe', 'fixtureuser', 'a,b', null]) {
+    assert.throws(() => validateScopeConfiguration({...scope(), challengeOpponent:invalid}, identity()));
+  }
+  await runBattleWorkflow(f.args);
+  assert.equal(f.calls.find(q => q.op === 'start-next').challengeOpponent, 'trainingfoe');
+  for (const [authorized, bound] of [['trainingfoe', null], [undefined, 'trainingfoe'], ['trainingfoe', 'secondfoe']]) {
+    const guarded = workflowFixture({stateChange: state => { state.challengeOpponent = bound; }});
+    if (authorized) guarded.args.scope.challengeOpponent = authorized;
+    await assert.rejects(runBattleWorkflow(guarded.args), {code:'challenge_opponent'});
+    assert.equal(guarded.calls.some(q => q.op === 'start-next'), false);
+  }
+  const held = workflowFixture({stateChange: state => { state.challengeOpponent = actual; }});
+  held.args.scope.challengeOpponent = actual;
+  held.args.beforeSearch = async () => { actual = null; };
+  await assert.rejects(runBattleWorkflow(held.args), {code:'challenge_opponent'});
+  assert.equal(held.calls.some(q => q.op === 'start-next'), false);
+});
+
+test('incoming practice checks direction at admission and after the manager gate before one named start',async()=>{
+  const opponent='trainingfoe';
+  assert.throws(()=>validateScopeConfiguration({...scope(),acceptIncomingChallenge:true},identity()),{code:'configuration'});
+  for(const invalid of [null,1,'true']){
+    assert.throws(()=>validateScopeConfiguration({...scope(),challengeOpponent:opponent,acceptIncomingChallenge:invalid},identity()),{code:'configuration'});
+  }
+  for (const [approved,initial,atGate,permitted] of [
+    [true,true,true,true], [true,false,true,false], [true,true,false,false], [false,true,true,false], [false,false,true,false],
+  ]) {
+    let direction=initial;
+    const f=workflowFixture({stateChange:state=>{
+      state.challengeOpponent=opponent;
+      state.acceptIncomingChallenge=direction;
+    }});
+    f.args.scope.challengeOpponent=opponent;
+    if(approved) f.args.scope.acceptIncomingChallenge=true;
+    f.args.beforeSearch=async()=>{direction=atGate;};
+    if(permitted){
+      await runBattleWorkflow(f.args);
+      const starts=f.calls.filter(q=>q.op==='start-next');
+      assert.equal(starts.length,1);
+      assert.equal(starts[0].challengeOpponent,opponent);
+      assert.equal(starts[0].acceptIncomingChallenge,true);
+    } else {
+      await assert.rejects(runBattleWorkflow(f.args),{code:'challenge_direction'});
+      assert.equal(f.calls.some(q=>q.op==='start-next'),false);
+    }
+  }
+});
 
 test('bot-excluded scope is explicit and configures its owned server policy before exactly one search',async()=>{
   assert.equal(validateScopeConfiguration({...scope(),excludeBots:true},identity()).excludeBots,true);
@@ -661,7 +727,11 @@ test('the CLI retains the same SDK and private operator when post-search attenti
   const recorder = createTimingRecorder({component: 'isolated_runner'});
   const result = await runRunner(['--run', '--session', 'fixture-session.json', '--scope', 'fixture-scope.json',...CLI_SELECTION], {
     codexProviderFactory:fixtureCliProvider, configurationReader: async () => ({identity: identity(), scope: scope(), ownTeamText: 'fixture team'}),
-    connect: async () => ({client}), operatorFactory: () => f.operator, controllerFactory: f.createController,
+    connect: async () => ({client}), operatorFactory: options => {
+      assert.deepEqual(options.preclaimReviewIdentity,identity());
+      assert.equal(options.readTimeoutMs,1500);assert.equal(options.mutationTimeoutMs,1500);
+      return f.operator;
+    }, controllerFactory: f.createController,
     verifyPolicy: f.args.verifyPolicy, qualifyCodex: f.args.qualifyCodex,
     timingFactory: async () => ({recorder, async flush() {}, async close() {timingClosed++;}, status: () => ({})}),
     attentionHandler: async handles => {handled = true; assert.equal(handles.operator, f.operator); assert.equal(handles.sdk, client); assert.equal(sdkClosed, 0); return {resolved: false};},
@@ -793,6 +863,19 @@ test('recovery cue template requires exact fresh tactical binding and original r
   assert.equal(recoveryCue(packet,{isolatedRecoveryAvailable:false,now:1001}).recoverCurrent,undefined);
 });
 
+test('only a fully observed open preview yields an explicit untouched recovery command',()=>{
+  const packet=actionableRecoveryPacket();
+  packet.binding.kind='preview';
+  packet.contextCompleteness={board:'native-board-present',opponentSheet:'complete-registered-six'};
+  const cue=()=>recoveryCue(packet,{isolatedRecoveryAvailable:true,now:1001});
+  assert.deepEqual(cue().recoverCurrent.expectedRequest,packet.expectedRequest);
+  packet.contextCompleteness.opponentSheet='unknown';
+  assert.equal(cue().recoverCurrentAvailable,false);
+  packet.contextCompleteness.opponentSheet='complete-registered-six';
+  packet.protection.state='staged';
+  assert.equal(cue().recoverCurrentAvailable,false);
+});
+
 test('staged, attempted, uncertain, repeated, waiting and review recovery cues never offer retry',()=>{
   const packet=actionableRecoveryPacket();
   for(const change of [p=>p.protection.state='staged',p=>p.protection.state='uncertain',p=>p.protection.sendAttemptObserved=true,
@@ -830,15 +913,15 @@ test('attention prefetches current context before early input and explicit recov
   let time = 1000;
   const controller = {
     async recoverCurrent(args) {calls.push(structuredClone(args)); time += 12; return {status: 'submitted', parentId: PARENT};},
-    async runSet() {calls.push('continue-same-set'); return {status: 'review-required', parentId: PARENT};},
+    async runSet(options) {calls.push(options); return {status: 'review-required', parentId: PARENT};},
   };
-  await serveAttentionMode({operator: {dispatch() {assert.fail('No manual native operation is needed');}}, identity: identity(), scope: scope(),
+  await serveAttentionMode({operator: {dispatch() {assert.fail('No manual native operation is needed');}}, identity: identity(), scope: {...scope(),continueAfterModelTimeout:true},
     runId, controller, now: () => time, failure: {code: 'operator', message: 'fixture', affectedParentId: PARENT},
     prepareHandoff: async args => {reads.push(args); await Promise.resolve(); time += 3;
       return {state: 'recovery-context', disposition: 'actionable', binding: expectedRequest};},
     input: Readable.from([JSON.stringify(query) + '\n', JSON.stringify(query) + '\n']), write: value => output.push(value)});
   assert.equal(reads[0].parentId, PARENT); assert.equal(reads[0].identity.sessionId, identity().sessionId);
-  assert.deepEqual(calls, [{expectedRequest}, 'continue-same-set']);
+  assert.deepEqual(calls, [{expectedRequest}, {continueAfterModelTimeout:true}]);
   assert.deepEqual(output.slice(0, 4).map(row => row.state), ['attention-required', 'recovery-cue', 'recovery-context', 'recovery-input-received']);
   assert.equal(output.find(row => row.state === 'recovery-context').handoffDelayMs, 3);
   assert.equal(output.find(row => row.state === 'recovery-result').completedAt, 1015);
@@ -874,6 +957,23 @@ test('fault notification is emitted without private source before handoff prepar
   for (const secret of ['secret-token', PRIVATE_FIXTURE_TEXT, 'private-session']) assert(!JSON.stringify(notice).includes(secret));
   assert.equal(controllerAttentionNotice({type: 'decision.complete'}, runId), null);
   assert(controllerAttentionNotice({...event, type: 'controller.preparation-failed'}, runId));
+});
+
+test('an opted-in provider deadline reports the automatic wait and verified submission on the same stream',()=>{
+  const fault={type:'decision.provider-failed',decisionPhase:'first',providerKind:'codex-cli',code:'deadline_exceeded',at:1234};
+  assert.equal(controllerAttentionNotice(fault,runId,true).timeoutContinuation,'checking');
+  assert.equal(controllerAttentionNotice(fault,runId).timeoutContinuation,undefined);
+  assert.equal(controllerAttentionNotice({...fault,code:'model_failed'},runId,true).timeoutContinuation,undefined);
+  const event={parentId:PARENT+'-privatepw',room:ROOM+'-privatepw',rqid:7,token:'PRIVATE-TOKEN',owner:'PRIVATE-OWNER'};
+  for(const [type,state] of [['recovery.waiting-for-next-request','timeout-continuation-waiting'],
+    ['recovery.timeout-continuation-submitted','timeout-continuation-submitted']]){
+    const notice=controllerAttentionNotice({...event,type},runId,true);
+    assert.equal(notice.state,state);assert.equal(notice.parentId,PARENT);assert.equal(notice.room,ROOM);assert.equal(notice.rqid,7);
+    assert(!/PRIVATE|privatepw/u.test(JSON.stringify(notice)));
+    assert.equal(controllerAttentionNotice({...event,type},runId),null);
+    assert.equal(controllerAttentionNotice({...event,type,parentId:'foreign'},runId,true),null);
+  }
+  assert.equal(controllerAttentionNotice({...event,type:'recovery.submitted'},runId,true),null,'ordinary manual submission cannot clear the automatic alarm');
 });
 
 test('a fresh native takeover retires the old attention owner without releasing or mutating reservations',async()=>{
@@ -1161,7 +1261,7 @@ test('live model deadline retains generation taxonomy, original code and same-ow
   assert.equal(controllerAttentionNotice({type:'decision.provider-failed',decisionPhase:'rich',providerKind:'codex-cli',code:'deadline_exceeded'},runId),null);
 });
 
-test('only an explicit 60s preview scope opts into bounded clock acquisition; turn45/unknown20 remain unchanged',async()=>{
+test('the explicit 60s preview retains its extended admission while ordinary ladder stays immediate',async()=>{
   for(const previewPlanningMs of [20000,60000]){
     const f=workflowFixture(),seen=[];f.args.scope.controlPolicy={...f.args.scope.controlPolicy,planningMs:45000,previewPlanningMs};
     const controller=f.args.createController;f.args.createController=config=>{seen.push(config);return controller(config);};
@@ -1171,6 +1271,40 @@ test('only an explicit 60s preview scope opts into bounded clock acquisition; tu
   }
   const invalid=scope();invalid.controlPolicy.previewPlanningMs=60000;invalid.controlPolicy.unknownClockMs=19000;
   assert.throws(()=>validateScopeConfiguration(invalid,identity()),{code:'configuration'});
+});
+
+test('only standard named practice with a 30s unknown clock opts into the short notification window',async()=>{
+  for(const [opponent,unknown,preview,expected] of [['trainingfoe',30000,45000,450],[undefined,30000,45000,undefined],['trainingfoe',20000,45000,undefined],['trainingfoe',30000,35000,undefined]]){
+    const f=workflowFixture({stateChange(state){
+      Object.assign(state.controlPolicy,{planningMs:45000,previewPlanningMs:preview,unknownClockMs:unknown});
+      state.timerPolicy={enabled:false};if(opponent)state.challengeOpponent=opponent;
+    }}),seen=[];
+    Object.assign(f.args.scope.controlPolicy,{planningMs:45000,previewPlanningMs:preview,unknownClockMs:unknown});
+    if(opponent)f.args.scope.challengeOpponent=opponent;
+    const create=f.args.createController;f.args.createController=config=>{seen.push(config);return create(config);};
+    await runBattleWorkflow(f.args);
+    assert.equal(seen[0].previewClockWaitMs,expected);assert.equal(seen[0].previewClockOpponent,expected?opponent:undefined);
+    assert.equal(seen[0].maxModelMs,undefined);assert.equal(f.calls.some(q=>q.name==='battle_set_timer'),false);
+  }
+});
+
+test('a larger standard unknown-clock scope requires timer-off evidence through the final idle gate',async()=>{
+  for(const [initial,afterGate,allowed] of [[false,false,true],[true,true,false],[undefined,undefined,false],[false,true,false]]){
+    let timer=initial;
+    const f=workflowFixture({stateChange(state){
+      Object.assign(state.controlPolicy,{planningMs:45000,previewPlanningMs:45000,unknownClockMs:30000});
+      if(timer!==undefined)state.timerPolicy={enabled:timer};
+    }});
+    Object.assign(f.args.scope.controlPolicy,{planningMs:45000,previewPlanningMs:45000,unknownClockMs:30000});
+    f.args.beforeSearch=async()=>{timer=afterGate;};
+    if(allowed)assert.equal((await runBattleWorkflow(f.args)).state,'review-required');
+    else await assert.rejects(runBattleWorkflow(f.args),{code:'policy'});
+    assert.equal(f.calls.some(q=>q.op==='start-next'),allowed);
+  }
+  for(const [preview,unknown] of [[45000,30001],[60000,30000]]){
+    const invalid=scope();Object.assign(invalid.controlPolicy,{previewPlanningMs:preview,unknownClockMs:unknown});
+    assert.throws(()=>validateScopeConfiguration(invalid,identity()),{code:'configuration'});
+  }
 });
 
 test('an unresolved preview admission read is retained into attention before any handoff read',async()=>{

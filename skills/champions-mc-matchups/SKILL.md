@@ -44,7 +44,7 @@ analysis does not expand the live budget.
 
 ## Required cycle
 
-Cycle revision: **2026-11-15.129**. Before live play and after a handoff read the
+Cycle revision: **2026-12-03.142**. Before live play and after a handoff read the
 complete [BO3 cycle](references/headless-battle-cycle.md), including its
 [search gate](references/headless-battle-cycle.md#before-a-new-search).
 Verify complete-folder status, reviewed sync and content read; previous private
@@ -125,6 +125,8 @@ plan. Mega is optional; its weather partner is not compulsory. Compare immediate
 and delayed evolution when defensive typing or ability changes incoming pressure.
 A named fast reserve supplies no attack window against available opposing control;
 apply the [control-response comparison](references/proactive-win-plans.md#choose-the-route-then-create-pressure).
+If a lead would switch before its first useful attack, compare starting its
+replacement and keeping that attacker in reserve against the same opposing lead.
 
 Against screens/setup/drain, use the
 [conversion plan](references/proactive-win-plans.md#break-screens-and-recovery-backed-setup):
@@ -180,17 +182,36 @@ replies before repeating the failed sequence.
   field-dependent priority and can change ordinary attack order too. Preserve
   both stay-in and entry branches as uncertainty; do not infer selection.
 - **Reactions before chip:** Check recipients on both sides, including opposing
-  ally-targeted stat support. Resulting ability/boost and support order precede
-  the actor-delivery check. A damaging secondary drop is possible, not certain;
+  ally-targeted stat support. Before counting survival against a boosted hit,
+  verify the returned events show the intended ally receiving the boost before
+  attacking. A damaging secondary drop is possible, not certain;
   compare the no-drop branch and a useful alternative when the boost breaks the
   payoff. Retain necessary pressure or a purposeful trade without a blanket ban.
 - **Needed actor after those changes:** Check both foes' eligible hits/denial into
   each actor and later answer. A simulated action attempt is not successful
   delivery; acting before fainting is not surviving. If partner disruption covers
-  the attack, verify its eligibility after recipient/field changes.
+  the attack, verify its eligibility after recipient/field changes. When entry or
+  Mega Evolution changes the incoming hit, name the form receiving it and the
+  move that can force the needed attacker out or KO it before its first attack.
+  Compare another entrant when changing the switch can preserve that window.
+  Before choosing an optional Mega Evolution, name what evolving gains this turn.
+  If the target Protects, which move can the other foe use into each form, and
+  what useful action remains? When base has the same move and priority, delay
+  evolution if base keeps an attack window and no checked damage threshold or
+  other immediate gain requires Mega. Account for forced exits. Evolve when its
+  typing, ability or added power delivers a needed attack or protects the plan.
+  If the partner only boosts damage, check that the recipient can land its hit in
+  time. If denied,
+  identify independent partner progress or a selected backup's first useful
+  action. A helped attack can still earn a trade when the helper faints.
 - **Preserve the actual answer:** Name primary answer, usable backup and HP/field/
   entry needs. A setter can remain needed for a later reset despite current
   weather. Compare Protect or checked replacement before spending it on chip.
+  If the partner switches or Protects while that answer stays in for chip, what
+  if both foes attack the exposed slot? Compare protecting the needed attacker
+  while its partner makes progress. Name the first useful action each line keeps.
+  Keep a split attack or trade when it delivers independent progress or necessary
+  removal before the attacker is lost.
   When waiting for opposing Speed control to expire, count the complete
   [stall and entry sequence](references/proactive-win-plans.md#stall-opposing-speed-control-without-spending-the-finisher).
   Prioritize the attacker denying that window over support whose effect already
@@ -207,8 +228,10 @@ replies before repeating the failed sequence.
   progress; state payoff/failure rather than intent.
 - **Order the damage:** Scalar checks establish benchmarks; an unresolved required
   removal before retaliation needs the one actual paired outcome. Name the
-  target and action/deadline it must prevent. Inspect ordered damage/denial,
-  surviving foes and next board, not summed ranges. Choose the most consequential
+  target and action/deadline it must prevent. For HP-dependent power, use the
+  attacker's HP when it moves, including faster spread hits or retargets. Inspect
+  ordered damage/denial, surviving foes and next board, not summed ranges.
+  Choose the most consequential
   plausible opposing pair; other responses stay untested. Include control expiry,
   actual beneficiaries and any required later reset. Support or Protect can allow
   opposing setup/recovery; compare its payoff with pressure and a checked answer.
@@ -222,9 +245,12 @@ replies before repeating the failed sequence.
   another outcome after capacity is spent.
 
 Read full mechanics for consequential exceptions: contact, typing, targeting,
-ability, field and order. Priority brackets precede Speed; Trick Room reverses
-Speed within a bracket, not priority. Protection follows the holder at resolution:
-withdrawing Armor Tail differs from a persistent field. Weather and terrain,
+ability, field and order. Priority brackets precede Speed. When priority protection
+or Speed control changes, compare both moves’ brackets and their order at resolution.
+Trick Room reverses Speed within a bracket. Credit Sucker Punch only if the target
+still has a damaging action pending when it resolves. An earlier priority attack
+can make it fail even when aimed at the partner. Withdrawing Armor Tail ends its
+protection. Persistent field effects follow their own durations. Weather and terrain,
 physical and special survival, redirection and spread protection are separate.
 Use [live lessons](references/live-battle-lessons.md) and
 [regression cases](references/battle-regression-cases.md) for affected failures and

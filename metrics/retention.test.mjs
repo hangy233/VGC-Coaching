@@ -25,6 +25,44 @@ const sourceText = () => values().map(value => JSON.stringify(value)).join('\n')
 async function prepared(t) { const dir = await workspace(t); await saveGameEvidence({ workspace: dir, teamId: TEAM, roomId: ROOM, events: values() }); await attachVerifiedReplay({ workspace: dir, teamId: TEAM, roomId: ROOM, url: URL, fetchImpl: replayFetch }); await write(dir, CHECKPOINT, JSON.stringify(checkpoint())); await write(dir, target, sourceText()); return dir; }
 const args = dir => ({ workspace: dir, teamId: TEAM, parentId: PARENT, checkpointFile: CHECKPOINT });
 
+test('a missing public own player line needs a matching named private side and an independently observed opponent',async t=>{
+  const dir=await workspace(t);
+  const setup=values().filter(e=>e.type!=='player'||e.data[0]!=='p1');
+  const request=(id,name)=>({room:ROOM,event:'request',request:{teamPreview:true,side:{id,name,pokemon:[]}}});
+  const player=(side,name)=>({room:ROOM,type:'player',data:[side,name]});
+  const save=events=>saveGameEvidence({workspace:dir,teamId:TEAM,roomId:ROOM,events});
+  for(const invalid of [
+    setup,
+    [request('p2','FixturePlayer'),...setup],
+    [request('p1','Wrong Player'),...setup],
+    [request('p1','FixturePlayer'),request('p2','FixturePlayer'),...setup],
+    [request('p1','FixturePlayer'),...setup.filter(e=>e.type!=='player')],
+    [request('p1','FixturePlayer'),...setup.map(e=>e.type==='player'?{...e,data:['p2','FixturePlayer']}:e)],
+    [request('p1',''),...setup],
+    [request('p1','FixturePlayer'),request('p2',''),...setup],
+    [request('p1','FixturePlayer'),request(undefined,'FixturePlayer'),...setup],
+    [player('p2','Another Opponent'),...values()],
+    [player('p1','Another Owner'),...values()],
+    [request('p1','Other'),...values()],
+    [request('p2',''),...values()],
+    values().map(e=>e.type==='player'&&e.data[0]==='p2'?player('p2','Fixture Player'):e),
+    values().map(e=>e.type==='player'&&e.data[0]==='p2'?player('p2','Another Opponent'):e),
+    [...values().slice(0,2),request('p2',''),...values()],
+    [...values().slice(0,2),player('p1','Other'),...values()],
+  ])await assert.rejects(save(invalid),/player identity/);
+  assert.equal((await save([request('p1',''),request('p1','Fixture Player'),...setup,player('p2','')])).complete,true);
+  assert.equal((await readGameEvidence({workspace:dir,teamId:TEAM,roomId:ROOM})).complete,true);
+});
+
+test('a new complete frame cannot erase a contradicting private side from an earlier partial archive',async t=>{
+  const dir=await workspace(t),save=events=>saveGameEvidence({workspace:dir,teamId:TEAM,roomId:ROOM,events});
+  const partial=await save([...values().slice(0,2),{room:ROOM,type:'request',request:{wait:true,side:{id:'p2',name:'',pokemon:[]}}}]);
+  assert.equal(partial.complete,false);
+  await assert.rejects(save(values()),/player identity/);
+  const retained=await readGameEvidence({workspace:dir,teamId:TEAM,roomId:ROOM});
+  assert.equal(retained.complete,false);assert.equal(retained.evidence.sha256,partial.evidence.sha256);
+});
+
 test('canonical evidence retains state, sheets and explicit decision phases while removing credentials and chat', async t => {
   const dir = await workspace(t), events = values();
   events.splice(6, 0,

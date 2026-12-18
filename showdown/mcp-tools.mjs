@@ -27,6 +27,7 @@ export function registerBattleTools(server, {workspace, call = callLocalSession}
   const invoke = async (op,args={}) => {
     const {commandId,...fields}=args;
     try {
+      if(op==='start' && fields.acceptIncomingChallenge===true && !fields.challengeOpponent)throw new Error('Incoming challenge start requires an exact named opponent');
       if(['stage-fallback','choose'].includes(op)&&fields.turnPlan!==undefined)fields.turnPlan=validateTurnPlan(fields.turnPlan,{actions:fields.actions});
       if(['stage-fallback','choose'].includes(op)&&fields.previewPlan!==undefined)fields.previewPlan=validatePreviewPlan(fields.previewPlan,{actions:fields.actions});
       const reply=await call(descriptorPath,{id:commandId || randomUUID(),op,...fields});
@@ -63,7 +64,7 @@ export function registerBattleTools(server, {workspace, call = callLocalSession}
   register('battle_wait','Wait for a state revision change (up to 30 seconds), including urgent ready prompts, turns, errors or results. Pass the last observed revision to avoid polling raw logs. Use format:compact for the current legal turn board, request age and local planning cutoffs directly, without an intermediate full snapshot. The default full format preserves complete observations.',{
     afterRevision:z.number().int().min(0).optional(),timeoutMs:z.number().int().min(0).max(30000).default(25000),format:z.enum(['full','compact']).default('full'),
   },args=>invoke('wait',args));
-  register('battle_start','Upload the terminal session’s locked approved team and search for ONE M-C BO3 set. Before calling, follow champions-mc-matchups: use battle_skill_status/read for current guidance, finish and verify the previous BO3 with battle_review_save/status (a justified no-change review is valid), then inspect battle_preflight blockers and warnings. Requires user authorization, the exclusive controller lease and enabled non-halted deadline protection in production; never auto-queues another set. The transport checks scope/idle, not review completion.',{confirmed,commandId,controllerLease},args=>invoke('start',args));
+  register('battle_start','Upload the locked approved team and start one M-C BO3. A named challenge requires the opponent and direction configured on the terminal session. In incoming-only mode supply acceptIncomingChallenge:true. For ladder matchmaking omit both fields. Before calling, read current matchup guidance with battle_skill_status/read, verify previous review completion with battle_review_status and inspect battle_preflight. Requires user authorization, the exclusive controller lease and enabled deadline protection.',{confirmed,commandId,controllerLease,challengeOpponent:z.string().regex(/^[a-z0-9]{1,18}$/).optional(),acceptIncomingChallenge:z.literal(true).optional()},args=>invoke('start',args));
   register('battle_authorize_sets','Extend the signed-in session’s set budget only after an explicit user request. Requires live, server-confirmed idle state with no pending match; keeps the same account and team, and never queues a search. Total budget is at most 100 sets.',{
     confirmed,commandId,controllerLease,additionalSets:z.number().int().min(1).max(100),
   },args=>invoke('authorize-sets',args));

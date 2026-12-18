@@ -76,7 +76,7 @@ async function boundedJson(response, signal) {
 export async function fetchVerifiedReplay({ url, roomId, username, ownSide, outcome, fetchImpl = globalThis.fetch } = {}) {
   return fetchReplay({ url, roomId, username, ownSide, outcome, fetchImpl });
 }
-async function fetchReplay({ url, roomId, username, ownSide, outcome, fetchImpl, previewProof }) {
+async function fetchReplay({ url, roomId, username, ownSide, outcome, fetchImpl, previewProof, registeredPlayers }) {
   const identity = canonicalReplayUrl(url, { roomId });
   if (!normalize(username) || typeof fetchImpl !== 'function' || (ownSide !== undefined && !['p1', 'p2'].includes(ownSide))) throw bad();
   const endpoint = `${ORIGIN}/${identity.accessId}.json`, signal = AbortSignal.timeout(15000);
@@ -100,7 +100,12 @@ async function fetchReplay({ url, roomId, username, ownSide, outcome, fetchImpl,
       if (!PROTOCOL.has(type) && !MINOR.has(type)) continue;
       if (type === 'tier') { if (!FORMAT.test(normalize(parts[0]))) throw bad(); formatObserved = true; }
       if (type === 'gametype') { if (parts[0] !== 'doubles') throw bad(); doubles = true; }
-      if (type === 'player' && ['p1', 'p2'].includes(parts[0]) && normalize(parts[1])) players[parts[0]] = normalize(parts[1]);
+      if (type === 'player' && ['p1', 'p2'].includes(parts[0]) && normalize(parts[1])) {
+        const side = parts[0], name = normalize(parts[1]), registered = normalize(registeredPlayers?.[side]);
+        if ((players[side] && players[side] !== name) || players[side === 'p1' ? 'p2' : 'p1'] === name ||
+            (registered && registered !== name)) throw bad();
+        players[side] = name;
+      }
       if (previewProof && type === 'player' && normalize(parts[1]) && normalize(parts[1]) !== previewProof.players[parts[0]]) throw bad();
       if (type === 'start') started = true;
       if (type === 'teampreview') preview = true;
@@ -188,7 +193,7 @@ async function registeredReplay({ workspace, teamId, roomId, url, fetchImpl = gl
     }
     localEvidence = {sourceKind:'sanitized-events',complete:false,events:[],decisions,sheets:room.sheets??{},previewObservation};
   }
-  const replay = await fetchReplay({ url, roomId, username: existing.username, ownSide: existing.ownSide, outcome: existing.outcome, fetchImpl, previewProof });
+  const replay = await fetchReplay({ url, roomId, username: existing.username, ownSide: existing.ownSide, outcome: existing.outcome, registeredPlayers: existing.players, fetchImpl, previewProof });
   if (ownedParentPreviewProof(existing, previewObservation)) previewObservation = {...previewObservation, replayLogSha256: replay.metadata.logSha256};
   if (previewObservation && localEvidence.events.length === 0) {
     // Preserve actual replay protocol as protocol and the status projection as
@@ -281,7 +286,7 @@ export async function recoverPreviewFromHistoricalStatus({workspace,teamId,roomI
   }
   const previewProof=previewTerminalProof(localEvidence.events,existing,previewObservation);
   if(!previewProof)throw new Error('Historical capture does not corroborate the exact owned parent, child, team, account and zero-progress history.');
-  const replay=await fetchReplay({url,roomId,username:existing.username,ownSide:existing.ownSide,outcome:existing.outcome,fetchImpl,previewProof});
+  const replay=await fetchReplay({url,roomId,username:existing.username,ownSide:existing.ownSide,outcome:existing.outcome,registeredPlayers:existing.players,fetchImpl,previewProof});
   previewObservation={...previewObservation,replayLogSha256:replay.metadata.logSha256};
   // Nothing is retained until independently fetched server protocol agrees.
   await archiveHistoricalCapture({workspace,teamId,roomId,capture});

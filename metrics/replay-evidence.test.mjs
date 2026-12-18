@@ -36,6 +36,9 @@ test('fetch checks owner, exact game, completion, result and format without expo
     { id: ROOM.slice(7), log: LOG.replace('|start\n', '') },
     { id: ROOM.slice(7), log: LOG.replace('|win|FixturePlayer', '|upkeep') },
     { id: ROOM.slice(7), log: LOG.replace('|player|p1|FixturePlayer', '|player|p1|Other') },
+    { id: ROOM.slice(7), log: LOG.replace('|player|p2|Opponent', '|player|p2|Fixture Player') },
+    { id: ROOM.slice(7), log: '|player|p1|Wrong Owner\n' + LOG },
+    { id: ROOM.slice(7), log: '|player|p2|Wrong Opponent\n' + LOG },
     { id: ROOM.slice(7), log: LOG, formatid: 'gen9ou' },
     { id: ROOM.slice(7), log: LOG.replace('|win|FixturePlayer', '|win|Opponent') },
     { id: ROOM.slice(7), log: `${LOG}|win|FixturePlayer\n` },
@@ -56,6 +59,8 @@ test('verified replay evidence survives reimport and appears in a game drilldown
   const dir = await workspace(t);
   await saveBattle({ workspace: dir, record: record() });
   const before = (await listTeams({ workspace: dir }))[0].usageOrder;
+  await assert.rejects(attachVerifiedReplay({workspace:dir,teamId:TEAM,roomId:ROOM,url:URL,fetchImpl:fetcher({id:ROOM.slice(7),log:LOG.replace('|player|p2|Opponent','|player|p2|DifferentOpp')})}),/could not be verified/);
+  await assert.rejects(saveBattle({workspace:dir,record:record({players:{p1:'FixturePlayer',p2:'DifferentOpp'}})}), /player identity/);
   const attached = await attachVerifiedReplay({ workspace: dir, teamId: TEAM, roomId: ROOM, url: `${URL}-privatepw`, fetchImpl: fetcher() });
   assert.equal(attached.replay.url, `${URL}-privatepw`);
   assert.ok(attached.replay.evidencePath.endsWith('.replay.log.gz'));

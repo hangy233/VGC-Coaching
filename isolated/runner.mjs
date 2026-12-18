@@ -51,6 +51,7 @@ const MESSAGES = Object.freeze({
   policy: 'The configured deadline protection was not verified, or an existing halt needs review.',
   readiness: 'The manual readiness mode or current server readiness token was not verified. Retain the same owner; do not advance the next preview until prepared.',
   matchmaking: 'The requested bot exclusion is not confirmed by the authenticated server settings; no new search was sent.',
+  challenge_opponent: 'The live session and the one-set scope must agree on the exact challenge opponent.',
   preflight: 'Native preflight has blockers; no new search was sent.',
   operator: 'A native operation failed or has an uncertain outcome. Inspect native status and retained traces; do not retry the mutation.',
   controller_preparation: 'Decision preparation stopped before another choice could be submitted. Inspect the recorded controller stage, error code and private diagnostic; retain the same operator for recovery.',
@@ -96,7 +97,7 @@ export function validateSessionConfiguration(value) {
 }
 
 export function validateScopeConfiguration(value, identity) {
-  requireThat(exactKeys(value, ['version', 'authorization', 'sessionId', 'teamId', 'account', 'maxSets', 'allowSearch', 'allowGenerationProbe', 'allowManualForfeit', 'manualReady', 'saveReplays', 'controlPolicy','allowPonder','qualificationReference','excludeBots']) && value.version === 1);
+  requireThat(exactKeys(value, ['version', 'authorization', 'sessionId', 'teamId', 'account', 'maxSets', 'allowSearch', 'allowGenerationProbe', 'allowManualForfeit', 'manualReady', 'saveReplays', 'controlPolicy','allowPonder','qualificationReference','excludeBots','continueAfterModelTimeout','challengeOpponent','acceptIncomingChallenge']) && value.version === 1);
   requireThat(typeof value.authorization === 'string' && value.authorization.trim().length >= 10 && value.authorization.length <= 2000);
   requireThat(value.sessionId === identity.sessionId && value.teamId === identity.teamId && value.account === identity.account);
   requireThat(value.maxSets === 1 && value.allowSearch === true && value.allowGenerationProbe === true && typeof value.saveReplays === 'boolean');
@@ -104,16 +105,24 @@ export function validateScopeConfiguration(value, identity) {
   requireThat(value.manualReady===undefined||typeof value.manualReady==='boolean');
   requireThat(value.allowPonder===undefined||typeof value.allowPonder==='boolean');
   requireThat(value.excludeBots===undefined||typeof value.excludeBots==='boolean');
+  if (value.acceptIncomingChallenge !== undefined) {
+    requireThat(typeof value.acceptIncomingChallenge === 'boolean' && value.challengeOpponent !== undefined);
+  }
+  if (value.challengeOpponent !== undefined) {
+    requireThat(typeof value.challengeOpponent === 'string' && /^[a-z0-9]{1,18}$/.test(value.challengeOpponent));
+    requireThat(value.challengeOpponent !== identity.account.toLowerCase().replace(/[^a-z0-9]/g, '') && value.excludeBots !== true);
+  }
+  requireThat(value.continueAfterModelTimeout===undefined||typeof value.continueAfterModelTimeout==='boolean');
   if(value.qualificationReference!==undefined)validateQualificationReferenceShape(value.qualificationReference);
   const policy = value.controlPolicy;
   requireThat(exactKeys(policy, ['enabled', 'forfeitIfStuck', 'emergencyDefaultChoice', 'planningMs', 'previewPlanningMs', 'unknownClockMs', 'safetyMarginMs']));
   requireThat(policy.enabled === true && typeof policy.forfeitIfStuck === 'boolean' && typeof policy.emergencyDefaultChoice === 'boolean');
   for (const key of ['planningMs', 'previewPlanningMs']) requireThat(Number.isInteger(policy[key]) && policy[key] >= 100 && policy[key] <= 60000);
-  requireThat(Number.isInteger(policy.unknownClockMs) && policy.unknownClockMs >= 100 && policy.unknownClockMs <= 20000);
+  requireThat(Number.isInteger(policy.unknownClockMs) && policy.unknownClockMs >= 100 && policy.unknownClockMs <= 30000);
   requireThat(Number.isInteger(policy.safetyMarginMs) && policy.safetyMarginMs >= 1000 && policy.safetyMarginMs <= 15000);
   requireThat(policy.planningMs > policy.safetyMarginMs && policy.previewPlanningMs > policy.safetyMarginMs && policy.unknownClockMs > policy.safetyMarginMs);
   requireThat(policy.previewPlanningMs!==60000||policy.unknownClockMs===20000);
-  return {...structuredClone(value),allowPonder:value.allowPonder??false};
+  return {...structuredClone(value),allowPonder:value.allowPonder??false,continueAfterModelTimeout:value.continueAfterModelTimeout??false};
 }
 
 const ponderShutdowns=new WeakMap();
@@ -164,7 +173,12 @@ function verifiedIdle(state) {
     !state.searchPending && !state.awaitingSet && !state.savingReplays && !state.switchingTeam && Array.isArray(state.actions) && state.actions.every(action => action.actionable === false) &&
     Array.isArray(state.rooms) && !state.rooms.some(room => room.id?.startsWith('game-bestof3-') && !room.ended), 'idle');
 }
+function verifiedChallenge(state, scope) {
+  requireThat((state.challengeOpponent ?? null) === (scope.challengeOpponent ?? null), 'challenge_opponent');
+  requireThat((state.acceptIncomingChallenge ?? false) === (scope.acceptIncomingChallenge ?? false), 'challenge_direction');
+}
 function verifiedMatchmaking(state, scope) {
+  verifiedChallenge(state, scope);
   if(scope.excludeBots!==true)return;
   requireThat(state.capabilities?.features?.ownedMatchmakingPolicy===true&&state.capabilities.operations?.includes('set-matchmaking-policy'),'matchmaking');
   requireThat(state.matchmakingPolicy?.excludeBots===true&&state.matchmakingPolicy.confirmed===true&&state.matchmakingPolicy.serverAllowLadderBots===false,'matchmaking');
@@ -464,6 +478,9 @@ export async function runBattleWorkflow({operator, createController, identity, s
     if(ownedControllerProof)requireThat(state.controller?.required===true&&state.controller.owner===ownedControllerProof.owner&&state.controller.generation===ownedControllerProof.generation,'operator');
     requireThat(scope.manualReady!==true||state.autoReady===false,'readiness');
   };
+  const verifyUnknownClockPolicy=state=>{
+    if(scope.controlPolicy.unknownClockMs>20000)requireThat(state.timerPolicy?.enabled===false,'policy');
+  };
   const releaseIdleOwnership=async()=>{
     // A failed/uncertain release is never retried by the outer catch. A fresh
     // identity/idle check must precede releasing this operator's native lease.
@@ -473,6 +490,8 @@ export async function runBattleWorkflow({operator, createController, identity, s
   try {
     let state = await dispatch({op: 'status', full: true});
     verifiedIdentity(state, identity); verifiedIdle(state);
+    verifiedChallenge(state, scope);
+    verifyUnknownClockPolicy(state);
     requireThat(scope.manualReady!==true||state.autoReady===false,'readiness');
     requireThat(Number.isInteger(state.authorizedSets) && Number.isInteger(state.searchesSent) && state.authorizedSets > state.searchesSent, 'allowance');
     requireThat(state.controlPolicy?.halted !== true, 'policy');
@@ -515,9 +534,12 @@ export async function runBattleWorkflow({operator, createController, identity, s
     requireThat(state.controlPolicy?.enabled === true && state.controlPolicy.halted === false, 'policy');
     for (const [key, value] of Object.entries(scope.controlPolicy)) requireThat(state.controlPolicy[key] === value, 'policy');
     const extendedPreview=scope.controlPolicy.previewPlanningMs===60000;
+    const practicePreview=scope.challengeOpponent && state.timerPolicy?.enabled===false &&
+      scope.controlPolicy.previewPlanningMs===45000 && scope.controlPolicy.unknownClockMs===30000 && scope.controlPolicy.safetyMarginMs===5000;
     controller = createController({operator, identity, ownTeamText, decisionProvider, skillVersion: policySource.skillVersion, skillSha256: skill.sourceSha256, matchupGuidance, manualReady:scope.manualReady===true,
       ...(codex?{decisionMode,codexContextMode:contextMode,maxContextBytes:MAX_CONTEXT_BYTES,fastFirst:false,singleCallResearch:false,maxRichContextBytes:MAX_CONTEXT_BYTES,automaticTacticalEvidence:false,teamGuidance,...(ponderRuntime?{background:ponderRuntime}:{})}:{}),
-      ...(extendedPreview?{previewClockWaitMs:2000,maxModelMs:60000}:{}),now,
+      ...(extendedPreview?{previewClockWaitMs:2000,maxModelMs:60000}:{}),
+      ...(practicePreview?{previewClockWaitMs:450,previewClockOpponent:scope.challengeOpponent}:{}),now,
       onEvidence:event=>{rememberAttempt(event);return onEvidence(event);},onEvent:event=>{rememberAttempt(event);return onEvent(event);}});
     await controller.initialize();
     const preflight = await call('battle_preflight', {teamId: identity.teamId}, true);
@@ -525,6 +547,7 @@ export async function runBattleWorkflow({operator, createController, identity, s
     const beforeSearchState = await dispatch({op: 'status', full: true});
     verifiedIdentity(beforeSearchState, identity); verifiedIdle(beforeSearchState);
     verifiedMatchmaking(beforeSearchState,scope);
+    verifyUnknownClockPolicy(beforeSearchState);
     if(beforeSearchState.controller?.required===true&&typeof beforeSearchState.controller.owner==='string'&&beforeSearchState.controller.owner&&Number.isSafeInteger(beforeSearchState.controller.generation))
       ownedControllerProof=Object.freeze({owner:beforeSearchState.controller.owner,generation:beforeSearchState.controller.generation});
     requireThat(scope.manualReady!==true||beforeSearchState.autoReady===false,'readiness');
@@ -537,12 +560,13 @@ export async function runBattleWorkflow({operator, createController, identity, s
         return {state:'cancelled-before-search',runId,teamId:identity.teamId,reason:admission.reason??'manager-cancelled',searchesAttempted:0,searchDispatchAttempted:false,searchDispatched:false,
           ownerReleased:true,clientRetained:true,clientStopped:false};
       }
-      const releasedState=await dispatch({op:'status',full:true});verifyOwnedIdle(releasedState);verifiedMatchmaking(releasedState,scope);
+      const releasedState=await dispatch({op:'status',full:true});verifyOwnedIdle(releasedState);verifiedMatchmaking(releasedState,scope);verifyUnknownClockPolicy(releasedState);
     }
     // Reserving before dispatch prevents any retry from granting another search.
     searched = true;
-    await dispatch({op: 'start-next', confirmed: true});
-    let result;try{result=await controller.runSet();}finally{await stopPonderBounded(ponderRuntime,onEvent);}
+    await dispatch({op: 'start-next', confirmed: true, ...(scope.challengeOpponent ? {challengeOpponent: scope.challengeOpponent} : {}),
+      ...(scope.acceptIncomingChallenge ? {acceptIncomingChallenge:true} : {})});
+    let result;try{result=await controller.runSet({continueAfterModelTimeout:scope.continueAfterModelTimeout===true});}finally{await stopPonderBounded(ponderRuntime,onEvent);}
     const observedParentId = canonical(result?.parentId ?? result?.parent?.id);
     if (PARENT.test(observedParentId) && !preSearchParentIds.has(observedParentId)) affectedParentId = observedParentId;
     if (!['review-required', 'post-result-pending'].includes(result?.status) && result?.state !== 'review-required') {
@@ -673,7 +697,9 @@ export function recoveryCue(packet,{isolatedRecoveryAvailable=false,now=Date.now
   const untouched=protection?.state==='unprotected'&&protection.sendAttemptObserved===false&&protection.sentOrAccepted===false&&
     protection.acceptanceEstablished===false&&Array.isArray(protection.submissionStatuses)&&protection.submissionStatuses.length===0;
   const exactBinding=exactRequest&&binding?.room===expected.room&&binding.rqid===expected.rqid&&binding.token===expected.token&&
-    ['turn','switch','replacement'].includes(binding.kind)&&['boardHash','legalHash','requestDigest'].every(key=>HASH.test(binding[key]??''));
+    (['turn','switch','replacement'].includes(binding.kind)||binding.kind==='preview'&&
+      packet.contextCompleteness?.board==='native-board-present'&&packet.contextCompleteness.opponentSheet==='complete-registered-six')&&
+    ['boardHash','legalHash','requestDigest'].every(key=>HASH.test(binding[key]??''));
   const available=packet?.disposition==='actionable'&&isolatedRecoveryAvailable===true&&!recoveryAlreadyAttempted&&fresh&&untouched&&exactBinding;
   return {state:'recovery-cue',disposition:dispositions.includes(packet?.disposition)?packet.disposition:'unavailable',
     ...(typeof packet?.reason==='string'&&/^[a-z][a-z0-9-]{0,79}$/u.test(packet.reason)?{reason:packet.reason}:{}),
@@ -873,7 +899,7 @@ export async function serveAttentionMode({operator, identity, scope, runId, inpu
             if(ownershipLost)return lostOwnerResult();
             requireThat(typeof controller.runSet === 'function', 'operator');
             write({state: 'isolated-resumed', id: query.id, parentId: failure.affectedParentId, at: now(), searchesAttempted: 0});
-            const resumed = await controller.runSet();
+            const resumed = await controller.runSet({continueAfterModelTimeout:scope.continueAfterModelTimeout===true});
             write({state: 'isolated-resume-result', id: query.id, at: now(), result: resumed,
               reviewRequired: resumed?.status === 'review-required', operatorRetained: true});
           }
@@ -933,15 +959,27 @@ export function recordControllerTiming(recorder, event = {}, teamId, runId) {
 
 /** Emit the fault at detection, before workflow unwinding or native handoff reads.
  * Private tokens, source, provider text and controller handles never enter this cue. */
-export function controllerAttentionNotice(event = {}, runId) {
+export function controllerAttentionNotice(event = {}, runId, continueAfterModelTimeout = false) {
   const name=event.type??event.name,firstProviderFailure=name==='decision.provider-failed'&&event.decisionPhase==='first'&&event.providerKind==='codex-cli';
+  const waiting=name==='recovery.waiting-for-next-request',submitted=name==='recovery.timeout-continuation-submitted';
+  if (waiting || submitted) {
+    const parentId=canonical(event.parentId),room=canonical(event.room);
+    if (continueAfterModelTimeout!==true || !PARENT.test(parentId) ||
+      !/^battle-gen9championsvgc2026regmc(?:bo3)?-[1-9]\d*$/u.test(room) || !Number.isSafeInteger(event.rqid) || event.rqid<0) return null;
+    return {state:waiting?'timeout-continuation-waiting':'timeout-continuation-submitted',runId,parentId,room,rqid:event.rqid,
+      requires:waiting?'The controller is waiting for the next untouched request in this set. Monitor this stream.':
+        'The controller submitted a choice for the fresh request and resumed this set.'};
+  }
   if (!firstProviderFailure&&!['controller.preparation-failed', 'controller.unavailable', 'controller.diagnostic-failed'].includes(name)) return null;
+  const checking=continueAfterModelTimeout===true && firstProviderFailure && ['deadline_exceeded','aborted'].includes(event.code);
   return {state: 'controller-attention', runId, detectedAt: event.at,
     ...(typeof event.code === 'string' && /^[A-Za-z][A-Za-z0-9_-]{0,79}$/u.test(event.code) ? {code: event.code} : {}),
     ...(firstProviderFailure?{stage:'first-provider',providerKind:event.providerKind}:typeof event.stage === 'string' && /^[a-z][a-z0-9-]{0,79}$/u.test(event.stage) ? {stage: event.stage} : {}),
     ...(typeof event.apiAttempted === 'boolean' ? {apiAttempted: event.apiAttempted} : {}),
     ...(typeof event.providerAttempted === 'boolean' ? {providerAttempted: event.providerAttempted} : {}),
-    requires: 'Continue reading this same stream for the fresh recovery-context. Do not detour through reports or health checks.'};
+    ...(checking?{timeoutContinuation:'checking'}:{}),
+    requires:checking?'Monitor this stream while the controller checks timeout recovery. An attention-required notice calls for manager action on this same runner.':
+      'Continue reading this same stream for the fresh recovery-context. Do not detour through reports or health checks.'};
 }
 
 const TEST_FILES = ["attention-alert.test.mjs","codex-cli-provider.test.mjs","codex-cli-transport.test.mjs","codex-session-context.test.mjs","codex-session-transport.test.mjs","codex-tool-schema.test.mjs","codex-wire.test.mjs","compact-model-tool-qualification.test.mjs","context-compaction-integration.test.mjs","context-compaction.test.mjs","decision-context.test.mjs","game-summary.test.mjs","launch.test.mjs","matchup-guidance.test.mjs","model-owned-tools.test.mjs","model-tool-cycle.test.mjs","model-tool-observed-qualification.test.mjs","model-tool-qualification.test.mjs","model-tool-validation.test.mjs","native-controller.test.mjs","ponder-controller.test.mjs","ponder-evidence.test.mjs","ponder-qualification.test.mjs","ponder-runner.test.mjs","ponder-runtime.test.mjs","qualification-reference.test.mjs","recovery-handoff.test.mjs","recovery-stream.test.mjs","runner.test.mjs","saved-choice-capture.test.mjs","saved-compact-replay.test.mjs","team-guidance.test.mjs"];
@@ -1024,7 +1062,7 @@ export async function runRunner(args, {workspace = ROOT, write = value => proces
     })();
     return ponderArchive;
   };
-  const onEvent=event=>{const notice=controllerAttentionNotice(event,runId);if(notice)write(notice);recordControllerTiming(timing?.recorder,event,identity.teamId,runId);};
+  const onEvent=event=>{const notice=controllerAttentionNotice(event,runId,scope.continueAfterModelTimeout===true);if(notice)write(notice);recordControllerTiming(timing?.recorder,event,identity.teamId,runId);};
   try {
     const connection = connect ? await connect({workspace, teamId: identity.teamId}) : await connectNativeSdk({workspace, teamId: identity.teamId});
     sdk = connection.client;
@@ -1033,7 +1071,7 @@ export async function runRunner(args, {workspace = ROOT, write = value => proces
     if(scope.allowPonder===true){const factory=ponderRuntimeFactory??(await import('./ponder-runtime.mjs')).createBattlePonderRuntime;
       ponderRuntime=await factory({workspace,profile:{provider:'codex-cli',model:options.model,reasoningEffort:options.reasoningEffort,contextMode:options.contextMode,serviceTier:options.serviceTier},mainDecisionProvider:provider.decisionProvider,nativeClient:sdk,onEvent});
       requireThat(object(ponderRuntime)&&['prepare','observeState','setMainBusy','setDecisionContext','notesFor','stop','drain','privateEvidence','status'].every(name=>typeof ponderRuntime[name]==='function'),'provider_configuration');}
-    operator = (operatorFactory ?? createOperator)({client: sdk, responseFile: 'in-memory-only', maxSearches: 1, readTimeoutMs: 1500, mutationTimeoutMs: 1500,returnAfterModelSend:scope.allowPonder===true,
+    operator = (operatorFactory ?? createOperator)({client: sdk, responseFile: 'in-memory-only', maxSearches: 1, readTimeoutMs: 1500, mutationTimeoutMs: 1500,preclaimReviewIdentity:identity,returnAfterModelSend:scope.allowPonder===true,
       publish: async () => ({}), timingRecorder: timing.recorder, onTimingFlush: () => timing.flush(),...(ponderRuntime?{onState:state=>ponderRuntime.observeState(state)}:{})});
     const result = await timing.recorder.run({traceId: runId, teamId: identity.teamId}, () => runBattleWorkflow({operator, createController: controllerFactory ?? createNativeController, identity, scope, ownTeamText, decisionProvider:provider.decisionProvider,contextMode:'session',serviceTier:options.serviceTier??'fast',...(ponderRuntime?{ponderRuntime,qualifyPonder,verifyPonderQualification}:{}),savedModelToolRequests,qualificationAdmission,requireModelToolReceipt:qualifyCodex===undefined,resetDecisionContext:provider.reset,qualifyCodex:qualifyCodex??provider.qualifyCodex, runId,
       ...(qualifyGeneration ? {qualifyGeneration} : {}), ...(verifyPolicy ? {verifyPolicy} : {}),...(beforeSearch?{beforeSearch}:{}),

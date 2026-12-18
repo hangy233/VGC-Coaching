@@ -743,6 +743,40 @@ test('unowned observer reads and live calculator reads retain their existing sho
   assert.deepEqual(live.calls.slice(before).map(row=>[row.request.name,row.options.timeout]),[['battle_turn_status',1500],['calculate_speed',1500]]);
 });
 
+test('the unclaimed runner admits a slow exact-team review only after fresh authenticated idle status',async()=>{
+  const startup={sessionId:SESSION,teamId:TEAM,account:'fixture-owner'};
+  const review=(tool,args,options)=>{
+    if(tool==='battle_status')return reply(idle());
+    if(options.timeout<1600)throw Object.assign(new Error('review exceeds the active read budget'),{code:-32001});
+    assert.equal(args.teamId,TEAM);return reply({complete:true});
+  };
+  for(const name of ['battle_review_status','battle_review_get']){
+    const command={id:'review',op:'call',name,args:{teamId:TEAM,...(name==='battle_review_get'?{parentId:'game-bestof3-fixture-1'}:{})}};
+    const observer=fixture(review,{readTimeoutMs:1500,postSetTimeoutMs:6000});
+    assert.match((await observer.operator.dispatch(command)).error,/active read budget/);
+    const runner=fixture(review,{preclaimReviewIdentity:startup,readTimeoutMs:1500,postSetTimeoutMs:6000});
+    assert.equal((await runner.operator.dispatch(command)).result.result.complete,true);
+    assert.deepEqual(runner.calls.map(row=>[row.request.name,row.options.timeout]),[['battle_status',1500],[name,6000]]);
+    await runner.operator.dispatch({id:'short-read',op:'turn'});
+    assert.equal(runner.calls.at(-1).options.timeout,1500);
+  }
+});
+
+test('pre-claim review rejects a changed or occupied session before reading evidence',async()=>{
+  const startup={sessionId:SESSION,teamId:TEAM,account:'fixture-owner'};
+  for(const state of [idle({sessionId:'replacement'}),idle({teamSha256:'f'.repeat(64)}),idle({username:'other'}),
+    idle({searchPending:true}),idle({controller:{owner:'other'}}),idle({rooms:[{id:ROOM,ended:false}]}),idle({actions:[action()]})]){
+    const {operator,calls}=fixture(()=>reply(state),{preclaimReviewIdentity:startup,readTimeoutMs:1500});
+    const result=await operator.dispatch({id:'stale-review',op:'call',name:'battle_review_status',args:{teamId:TEAM}});
+    assert(result.error);assert.deepEqual(calls.map(row=>[row.request.name,row.options.timeout]),[['battle_status',1500]]);
+  }
+  const ordinary=fixture(()=>reply(idle()),{preclaimReviewIdentity:startup,readTimeoutMs:1500});
+  for(const [i,[name,args]] of [['battle_review_status',{teamId:'d'.repeat(64)}],['battle_preflight',{teamId:TEAM}],['calculate_speed',{}]].entries()){
+    await ordinary.operator.dispatch({id:'ordinary-'+i,op:'call',name,args});
+  }
+  assert.deepEqual(ordinary.calls.map(row=>[row.request.name,row.options.timeout]),[['battle_review_status',1500],['battle_preflight',1500],['calculate_speed',1500]]);
+});
+
 test('an idle read timeout remains bounded and never retries the read or changes later immediate-read budgets',async()=>{
   const {operator,calls}=fixture((name,args)=>{
     if(name==='battle_turn_status')return reply(idle());

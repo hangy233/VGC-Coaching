@@ -328,6 +328,30 @@ test('replay verification rejects mismatched outcome, missing player/start, shor
   const verified=await c.verifyReplay({room,username:'Alice',fetchImpl:async()=>replayResponse({id,log:good})});assert.equal(verified.verified,true);
 });
 
+test('replay verification binds both named sides when an empty player slot retires after the result',async()=>{
+  const id=room.slice(7);
+  for(const end of ['|win|Alice','|tie']){
+    const good=['|player|p1|Alice','|player|p2|Bob','|start','|turn|2',end].join('\n');
+    for(const [localTail,remoteTail] of [['\n|player|p2||',''],['','\n|player|p2||']]){
+      const {c,grant}=setup();c.receive('>'+room+'\n'+good+localTail);grant('save-replay');c.saveReplay(room);
+      c.receive('|popup|https://replay.pokemonshowdown.com/'+id);
+      const history=[...c.state(room).battleLog];
+      const verify=log=>c.verifyReplay({room,username:'Alice',fetchImpl:async()=>replayResponse({id,log})});
+      for(const bad of [
+        good.replace('|player|p2|Bob','|player|p2||'),
+        good.replace('|player|p1|Alice\n|player|p2|Bob','|player|p1|Bob\n|player|p2|Alice'),
+        good.replace('|player|p2|Bob','|player|p2|Alice'),
+        good.replace('|player|p2|Bob','|player|p2|Other\n|player|p2|Bob'),
+        good.replace('|player|p2|Bob\n','')+'\n|player|p2|Bob',
+        good+'\n|player|p2|Other',good+'\n'+end,
+      ])await assert.rejects(verify(bad));
+      assert.equal(c.replays.length,0);
+      assert.equal((await verify(good+remoteTail)).verified,true);
+      assert.deepEqual(c.state(room).battleLog,history);
+    }
+  }
+});
+
 test('a finished preview concession verifies only with exact local preview, players and M-C evidence',async()=>{
   const previewRoom=room+'9',id=previewRoom.slice(7),good=`|tier|${FORMAT}\n|player|p1|Alice\n|player|p2|Bob\n|teampreview|4\n|-message|Alice forfeited the series.\n|win|Bob`;
   const make=({local=good}={})=>{const f=setup();f.c.receive(`>${previewRoom}\n${local}`);f.grant('save-replay',previewRoom);f.c.saveReplay(previewRoom);f.c.receive(`|popup|https://replay.pokemonshowdown.com/${id}`);return f;};

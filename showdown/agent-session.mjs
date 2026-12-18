@@ -8,6 +8,7 @@ import {replacementOptions,legalReplacementPairs} from './choice-validation.mjs'
 import {compactTurnBoard} from './turn-board.mjs';
 import {selectEmergencyActions} from './emergency-choice.mjs';
 import {compareTimerObservations,safeServerNotice} from './client.mjs';
+import {openingHistoryReconciled,safeObservedText} from './protocol-action.mjs';
 import {createTurnPlanMemory,validateTurnPlan,validateTurnPlanBinding,validatePreviewPlan} from './turn-plan.mjs';
 import {buildTurnFacts} from '../planning/board.mjs';
 import {boardDigest,digest,requestDigest} from '../planning/identity.mjs';
@@ -17,6 +18,31 @@ import {canonicalRecoveryRoom, restoredSetEvidence} from './restored-set.mjs';
 import {createChoiceStateHistory,assembleChoiceState} from '../simulation/choice-state.mjs';
 
 const {Teams,TeamValidator}=createRequire(import.meta.url)('pokemon-showdown');
+
+// Use the public switch protocol before turn one. The first actionable board can
+// already show a turn-one switch or replacement; a registered six is not a lead.
+export function observedOpening(lines,warnings) {
+  if (!openingHistoryReconciled(warnings)) return null;
+  const start = lines.findIndex(line => line === '|start' || line === '|start|');
+  if (start < 0 || lines.slice(start + 1).some(line => /^\|start(?:\||$)/u.test(line))) return null;
+  const boundaryMarker = /^\|(?:turn|win|tie)(?:\||$)/u;
+  const turn = lines.findIndex((line,index) => index > start && boundaryMarker.test(line));
+  if (lines[turn] !== '|turn|1') return null;
+  const entered = lines.slice(start + 1, turn).filter(line => line.startsWith('|switch|'));
+  if (entered.length !== 4) return null;
+  const leads = entered.map(line => {
+    const [, , actor, details] = line.split('|');
+    return {slot:/^(p[12][ab]): /u.exec(actor)?.[1], displayedSpecies:safeObservedText(details?.split(',')[0])};
+  });
+  if (leads.some(row => !row.slot || !row.displayedSpecies) ||
+      new Set(leads.map(row => row.slot)).size !== 4) return null;
+  const boundary = lines.findIndex((line,index) => index > turn && boundaryMarker.test(line));
+  if (boundary < 0 || !(/^\|(?:win\|.+|tie(?:\||$))/u.test(lines[boundary]) || lines[boundary] === '|turn|2')) return null;
+  const actions = lines.slice(turn + 1, boundary).filter(line => /^\|(?:switch|drag|replace|move|cant|faint|-fieldstart)\|/u.test(line));
+  const firstTurnActionEvents = actions.filter(line => safeObservedText(line,220)).slice(0,8);
+  return {leads,firstTurnActionEvents,omittedActionEvents:actions.length - firstTurnActionEvents.length};
+}
+
 const RUNTIME_REVISION=createHash('sha256').update(readFileSync(new URL(import.meta.url))).digest('hex');
 const RUNTIME_MODULES=Object.freeze({
   'showdown/agent-session.mjs':RUNTIME_REVISION,
@@ -45,6 +71,8 @@ const LOADED_AT=new Date().toISOString();
 const SUPERVISOR_EMERGENCY=Symbol('supervisor-emergency-default');
 
 const normalized = text => String(text || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+const PREVIEW_HEADER = new Set(['gametype','player','gen','tier','teamsize','clearpoke','poke','teampreview']);
+const PREVIEW_PRESENTATION = new Set(['','init','title','rule','seed','rated','timestamp','t:','j','l','n','J','L','N','c','c:','chat','message','-message','hint','-hint','html','uhtml','uhtmlchange','controlshtml','fieldhtml','showteam','inactive','inactiveoff','sentchoice']);
 const check = (condition, message) => { if (!condition) throw new Error(message); };
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 function simulationSemantic(value){
@@ -60,7 +88,7 @@ function publishedSheet(packed){
     nature:columns[index]?.[5]?set.nature:null,level:columns[index]?.[10]?set.level:null,
     gender:columns[index]?.[7]?set.gender:null,shiny:!!set.shiny}));
 }
-const EVENTS = ['request','battle-event','sheet','timer','result','ready','server-error','server-notice','search-rejected','choice-status','action-status','forfeit-status','search-state','room-renamed','replay-url','replay-verified','replay-failed','matchmaking-settings','disconnected'];
+const EVENTS = ['request','battle-event','sheet','timer','result','ready','server-error','server-notice','search-rejected','challenge-evidence','choice-status','action-status','forfeit-status','search-state','room-renamed','replay-url','replay-verified','replay-failed','matchmaking-settings','disconnected'];
 const SERVER_ERROR_CATEGORIES=new Set(['invalid-choice','unavailable-choice','unclassified']);
 const SERVER_ERROR_REASONS=new Set(['too-late','game-over','not-your-turn','nothing-to-choose','nothing-to-cancel','trapped','move-disabled','battle-crashed','unclassified']);
 const RESEARCH_LIMITS=Object.freeze({calculator:3,simulation:1,turnKeys:512,simulationCacheEntries:32,resultCacheEntries:96,resultBytes:1024*1024});
@@ -85,13 +113,19 @@ function ownedServerErrorDiagnostic(text,state){
 
 /** One explicitly bounded local session; emergency legal defaults are opt-in. */
 export class AgentSession extends EventEmitter {
-  constructor(client, {username, packed, authorizedSets = 1, autoReady = true, now = Date.now, replayFetchImpl = globalThis.fetch, replayBudgetMs = 25000,recorderFactory,decisionNoteWriter,replayPolicy=false,replayPreservationVerifier,timerPolicy=false,excludeBots=false,controllerRequired=true,controlTimers={},monotonicNow=()=>performance.now(),restoredSetProof} = {}) {
+  constructor(client, {username, packed, authorizedSets = 1, autoReady = true, now = Date.now, replayFetchImpl = globalThis.fetch, replayBudgetMs = 25000,recorderFactory,decisionNoteWriter,replayPolicy=false,replayPreservationVerifier,timerPolicy=false,excludeBots=false,controllerRequired=true,controlTimers={},monotonicNow=()=>performance.now(),restoredSetProof,challengeOpponent,acceptIncomingChallenge=false} = {}) {
     super();
     check(typeof username === 'string' && normalized(username), 'Username required');
     check(typeof packed === 'string' && packed.length > 10, 'Approved packed team required');
     check(Number.isInteger(authorizedSets) && authorizedSets >= 1 && authorizedSets <= 100, 'Invalid set limit');
     check(createHash('sha256').update(packed).digest('hex') === client.expectedTeamHash, 'Team differs from approved fixed team');
     this.client = client; this.username = username; this.packed = packed;
+    check(challengeOpponent===client.challengeOpponent && (challengeOpponent===undefined ||
+      typeof challengeOpponent==='string' && /^[a-z0-9]{1,18}$/u.test(challengeOpponent) && challengeOpponent!==normalized(username) && !restoredSetProof && !excludeBots),'Named challenge configuration differs from this session');
+    Object.defineProperty(this,'challengeOpponent',{value:challengeOpponent});
+    check(typeof acceptIncomingChallenge==='boolean' && acceptIncomingChallenge===(client.acceptIncomingChallenge??false) &&
+      (!acceptIncomingChallenge || challengeOpponent),'Incoming challenge mode differs from this session');
+    Object.defineProperty(this,'acceptIncomingChallenge',{value:acceptIncomingChallenge});
     this.authorizedSets = authorizedSets; this.autoReady = autoReady; this.now = now;
     check(typeof replayFetchImpl==='function' && Number.isInteger(replayBudgetMs) && replayBudgetMs>0 && replayBudgetMs<=25000,'Invalid replay transport configuration');
     this.replayFetchImpl=replayFetchImpl;this.replayBudgetMs=replayBudgetMs;this.savingReplays=false;
@@ -102,6 +136,7 @@ export class AgentSession extends EventEmitter {
     check(typeof excludeBots==='boolean','Bot-exclusion policy must be boolean');this.excludeBots=excludeBots;
     this.id = randomUUID(); this.revision = 0; this.searchesSent = 0; this.stopped = false;
     this.choiceHistories=new Map();this.choiceHistorySequences=new Map();this.frozenChoiceContexts=new Map();
+    this.namedSimulationHeaders=new WeakMap();
     this.researchBudgets=new Map();this.researchReservations=new Map();this.researchCacheClaims=new Set();this.researchResultClaims=new Set();this.researchBudgetIdentity=hash([this.id,client.expectedTeamHash]);
     this.commands = new Map();this.commandFingerprints=new Map(); this.readySent = new Set(); this.notices = []; this.listeners = [];
     this.ownedRooms = new Set(); this.ownedParents = new Set(); this.roomParents = new Map(); this.awaitingSet = false;
@@ -128,12 +163,12 @@ export class AgentSession extends EventEmitter {
         }
         if (event === 'disconnected') {this.stopped = true;this.turnPlans.invalidate();for(const history of this.choiceHistories.values())history.invalidate('Native connection ended');this.frozenChoiceContexts.clear();this.clearResearchBudgets();}
         if(event==='room-renamed')this.migrateRoom(value);
-        if(event==='result')this.releaseEndedResearchResults();
+        if(event==='result'){if(this.challengeOpponent)client.settleCompletedChallenge();this.releaseEndedResearchResults();}
         if(event==='action-status'){
           const action=client.rooms.get(value.room)?.lastAction;
           for(const context of this.actionContexts.values())if(context.room===value.room&&context.rqid===action?.rqid)context.lastObservedStatus=value.status;
         }
-        if(event==='search-state' && this.cancellation && value.searching.length===0 && !Object.keys(value.games || {}).length)this.cancellation.status='idle-observed';
+        if(event==='search-state' && !this.challengeOpponent && this.cancellation && value.searching.length===0 && !Object.keys(value.games || {}).length)this.cancellation.status='idle-observed';
         this.captureRooms();
         this.observeControlEvent(event,value);
         this.supervisor.refresh(event);
@@ -141,7 +176,7 @@ export class AgentSession extends EventEmitter {
         if (this.autoReady && ['ready','search-state','request'].includes(event)) this.confirmPendingReady();
         // Publish the actionable board first. The enabled timer policy can then
         // acquire a real preview countdown without waiting for a preview choice.
-        if(['request','search-state','battle-event','room-renamed'].includes(event))this.queuePreviewTimer();
+        if(['request','search-state','battle-event','room-renamed','challenge-evidence'].includes(event))this.queuePreviewTimer();
         if(['result','search-state','room-renamed'].includes(event)||event==='battle-event'&&client.rooms.get(value.room)?.ended)queueMicrotask(()=>this.maybePreserveReplays());
       };
       client.on(event, listener); this.listeners.push([event,listener]);
@@ -149,17 +184,69 @@ export class AgentSession extends EventEmitter {
     const simulationLine=value=>this.observeSimulationLine(value);
     client.on('simulation-line',simulationLine);this.listeners.push(['simulation-line',simulationLine]);
   }
+  namedSimulationPrefix(value,owned){
+    const room=this.client.rooms.get(value.room),attempt=this.client.currentChallenge();
+    if(!room||!attempt||value.epoch!==attempt.epoch||!value.connected||attempt.previousRooms.has(canonicalRecoveryRoom(value.room)))return null;
+    let header=this.namedSimulationHeaders.get(room);
+    if(!header){
+      header={attempt,frames:[],bytes:0,generation:false,doubles:false,previewRqid:null};
+      this.namedSimulationHeaders.set(room,header);
+    }
+    if(!header.frames||header.attempt!==attempt)return null;
+    const discard=()=>{header.frames=null;return null;};
+    if(room.challengePlayerConflict)return discard();
+    const verified=()=>owned&&header.generation&&header.doubles&&header.previewRqid!==null&&
+      room.request?.rqid===header.previewRqid&&this.client.challengeChildMatches(value.room,this.roomParents.get(value.room));
+    if(value.type!=='request'&&!PREVIEW_HEADER.has(value.type)&&verified()){
+      // A parent link may arrive after the child's preview. Include this first
+      // owned event exactly once, after the already received public/private prefix.
+      const frames=header.frames;this.namedSimulationHeaders.delete(room);return [...frames,value];
+    }
+    if(PREVIEW_PRESENTATION.has(value.type))return null;
+    if(header.frames.length>=128||typeof value.line!=='string'||value.line.length>65536)return discard();
+    header.bytes+=Buffer.byteLength(value.line);
+    if(header.bytes>131072)return discard();
+    if(value.type==='request'){
+      const request=value.request;
+      if(header.previewRqid!==null||request?.teamPreview!==true||!Number.isSafeInteger(request.rqid)||
+        !['p1','p2'].includes(request.side?.id)||normalized(request.side.name)!==attempt.account)return discard();
+      header.previewRqid=request.rqid;
+      header.frames.push({type:'request',request:structuredClone(request),epoch:value.epoch,connected:true,observedAt:value.observedAt});
+    }else{
+      if(!PREVIEW_HEADER.has(value.type))return discard();
+      if(value.type==='gen'){
+        if(header.generation||!/^\|gen\|(?:0|9)$/u.test(value.line))return discard();
+        header.generation=true;
+      }else if(value.type==='gametype'){
+        if(header.doubles||value.line!=='|gametype|doubles')return discard();
+        header.doubles=true;
+      }
+      header.frames.push(value);
+    }
+    if(!verified())return null;
+    this.namedSimulationHeaders.delete(room);return header.frames;
+  }
   observeSimulationLine(value){
-    if(!this.ownedRooms.has(value?.room)||this.roomTeamId(value.room)!==this.client.expectedTeamHash)return;
+    if(!value?.room)return;
+    const owned=this.ownedRooms.has(value.room)&&this.roomTeamId(value.room)===this.client.expectedTeamHash;
+    if(!owned&&!this.challengeOpponent)return;
     try{
       let history=this.choiceHistories.get(value.room);
+      let frames=[value];
       if(!history){
+        if(this.challengeOpponent){
+          frames=this.namedSimulationPrefix(value,owned);
+          if(!frames)return;
+        }
         history=createChoiceStateHistory({sessionId:this.id,room:value.room,teamId:this.roomTeamId(value.room),epoch:value.epoch,teamText:Teams.export(Teams.unpack(this.packed))});
         this.choiceHistories.set(value.room,history);this.choiceHistorySequences.set(value.room,0);
       }
-      const sequence=(this.choiceHistorySequences.get(value.room)??0)+1;this.choiceHistorySequences.set(value.room,sequence);
-      const metadata={sequence,epoch:value.epoch,connected:value.connected===true,observedAt:value.observedAt};
-      if(value.type==='request')history.observeRequest(value.request,metadata);else history.observeLine(value.line,metadata);
+      if(!owned)return;
+      for(const frame of frames){
+        const sequence=(this.choiceHistorySequences.get(value.room)??0)+1;this.choiceHistorySequences.set(value.room,sequence);
+        const metadata={sequence,epoch:frame.epoch,connected:frame.connected===true,observedAt:frame.observedAt};
+        if(frame.type==='request')history.observeRequest(frame.request,metadata);else history.observeLine(frame.line,metadata);
+      }
     }catch{
       this.choiceHistories.get(value?.room)?.invalidate('Native structural feed could not be validated');
     }
@@ -459,7 +546,9 @@ export class AgentSession extends EventEmitter {
       actionPlan:this.turnPlans.snapshot({teamId:this.roomTeamId(room.id),room:room.id,rqid:room.request?.rqid,revision:room.revision}),
       ...(previewRooms.has(room.id)?{opponentSheets:Object.fromEntries(Object.entries(room.sheets||{}).filter(([side])=>side!==room.request.side?.id).map(([side,packed])=>[side,publishedSheet(packed)])),opponentSheetUncertainty:'Registered six and published sets only; selected four, stat investments and next actions are unknown.'}:{})}));
     return {sessionId:this.id,revision:this.revision,observedAt,connected:this.client.connected,authenticated:this.client.authenticated,stopped:this.stopped,transport:this.client.transportStatus?.()||null,controller:this.controller.status(),controlPolicy,timerPolicy:this.timerPolicySnapshot(),matchmakingPolicy:this.matchmakingPolicySnapshot(),actions,
-      autoReady:this.autoReady,savingReplays:this.savingReplays,awaitingSet:this.awaitingSet,searchPending:!!this.client.searchPending,switchingTeam:this.switchingTeam,search:this.client.searchState||null,
+      autoReady:this.autoReady,challengeOpponent:this.challengeOpponent??null,challengeStatus:this.client.challengeAttempt?.status??null,
+      acceptIncomingChallenge:this.acceptIncomingChallenge,incomingChallenge:this.client.currentIncomingChallenge?.()??null,
+      savingReplays:this.savingReplays,awaitingSet:this.awaitingSet,searchPending:this.matchmakingPending(),switchingTeam:this.switchingTeam,search:this.client.searchState||null,
       rooms:[...this.client.rooms.values()].filter(room=>this.ownedRooms.has(room.id)).map(room=>({id:room.id,parentId:this.roomParents.get(room.id),ended:room.ended,result:room.result||null})),
       timing:{observedAt,requests:this.actions({includePending:true}).filter(action=>action.kind!=='ready').map(action=>{
         const record=controlPolicy.pending.find(value=>value.token===action.token),remaining=value=>Number.isFinite(value)?Math.max(0,value-observedAt):null;
@@ -513,7 +602,11 @@ export class AgentSession extends EventEmitter {
     this.captureRestoredSet();
     if (!this.searchesSent && !this.restoredSetParent) return;
     if(this.awaitingSet) {
-      const candidates=Object.keys(this.client.searchState?.games || {}).filter(room=>/^game-bestof3-gen9championsvgc2026regmcbo3-\d+(?:-[a-z0-9]+pw)?$/.test(room) && !this.ownedParents.has(room));
+      let candidates=Object.keys(this.client.searchState?.games || {}).filter(room=>/^game-bestof3-gen9championsvgc2026regmcbo3-\d+(?:-[a-z0-9]+pw)?$/.test(room) && !this.ownedParents.has(room));
+      if(this.challengeOpponent){
+        candidates=candidates.filter(room=>this.client.challengeParentMatches(room));
+        if(candidates.length===1)this.client.bindChallengeParent(candidates[0]);
+      }
       // An ambiguous set list never grants control over an arbitrary battle.
       if(candidates.length===1){this.ownedParents.add(candidates[0]);this.ownedRooms.add(candidates[0]);this.roomParents.set(candidates[0],candidates[0]);this.roomTeams.set(candidates[0],this.client.expectedTeamHash);this.awaitingSet=false;if(this.cancellation)this.cancellation.status='match-observed';if(this.replayPolicy.enabled)this.replayPreservation.set(candidates[0],{parentId:candidates[0],teamId:this.client.expectedTeamHash,status:'awaiting-completion',required:true,attempted:false,verifiedChildIds:[],preservedChildIds:[],failures:[]});}
     }
@@ -529,6 +622,7 @@ export class AgentSession extends EventEmitter {
     }
     for (const r of this.client.rooms.values()) {
       if (this.ownedRooms.has(r.id)) for (const child of r.children) if(/^battle-gen9championsvgc2026regmcbo3-\d+(?:-[a-z0-9]+pw)?$/.test(child)){
+        if(this.challengeOpponent && !this.client.challengeChildMatches(child,r.id))continue;
         if(this.isRestoredRoom(r.id)&&!this.validateRestoredChild(child))continue;
         const newlyRestored=this.isRestoredRoom(r.id)&&!this.ownedRooms.has(child);
         this.ownedRooms.add(child);this.roomParents.set(child,this.roomParents.get(r.id));this.roomTeams.set(child,this.roomTeamId(r.id));
@@ -615,6 +709,7 @@ export class AgentSession extends EventEmitter {
     const c = this.client, output = [];
     for (const r of c.rooms.values()) {
       if (!this.ownedRooms.has(r.id) || this.isRestoredRoom(r.id) || r.ended || c.rooms.get(this.roomParents.get(r.id))?.ended || c.pendingForfeit(r.id)) continue;
+      if(this.challengeOpponent && !c.challengeChildMatches(r.id,this.roomParents.get(r.id)))continue;
       const q = r.request;
       if (r.epoch === c.epoch && q && normalized(q.side?.name)===normalized(this.username) && !q.wait && !r.confirmedChoice) {
         const key = `choose:${r.id}:${q.rqid}:${r.revision}`;
@@ -628,6 +723,7 @@ export class AgentSession extends EventEmitter {
     }
     for (const r of c.rooms.values()) {
       if (!this.ownedRooms.has(r.id) || this.isRestoredRoom(r.id) || r.ended || r.readyPrompt?.epoch !== c.epoch || c.pendingForfeit(r.id)) continue;
+      if(this.challengeOpponent && !c.challengeParentMatches(r.id))continue;
       const key = `ready:${r.id}:${r.readyPrompt.token}`;
       if (c.sent.has(key) || this.readySent.has(key)) continue;
       if (r.children.some(child => output.some(action => action.room === child))) continue;
@@ -653,13 +749,24 @@ export class AgentSession extends EventEmitter {
       this.revision++; this.emit('change',{revision:this.revision,event:'readiness'});
     }
   }
+  matchmakingPending() {
+    const c=this.client;
+    if(!c.searchPending)return false;
+    // The wire reservation lasts until the official result and idle. Recovery
+    // can act during a named set once the server identifies its owned parent.
+    if(!this.challengeOpponent || this.awaitingSet || c.currentChallenge()?.status!=='matched' || c.searchState?.searching?.length)return true;
+    return !Object.keys(c.searchState?.games||{}).some(room=>this.ownedParents.has(room) &&
+      c.rooms.get(room)?.ended===false && c.challengeParentMatches(room));
+  }
   snapshot() {
     this.captureRooms();
     return {
       sessionId:this.id,revision:this.revision,connected:this.client.connected,authenticated:this.client.authenticated,stopped:this.stopped,
       username:this.username,teamSha256:this.client.expectedTeamHash,authorizedSets:this.authorizedSets,searchesSent:this.searchesSent,autoReady:this.autoReady,
+      challengeOpponent:this.challengeOpponent??null,challengeStatus:this.client.challengeAttempt?.status??null,
+      acceptIncomingChallenge:this.acceptIncomingChallenge,incomingChallenge:this.client.currentIncomingChallenge?.()??null,
       restoredSetRecovery:this.restoredSetProof?{parentId:this.restoredSetProof.parentId,currentParent:this.restoredSetParent,authority:this.restoredSetProof.authority,observationEnabled:this.restoredSetObservationEnabled,priorChildIds:this.restoredSetProof.childIds,searchesAdded:0}:null,
-      savingReplays:this.savingReplays,awaitingSet:this.awaitingSet,searchPending:!!this.client.searchPending,
+      savingReplays:this.savingReplays,awaitingSet:this.awaitingSet,searchPending:this.matchmakingPending(),
       replayPolicy:this.replayPolicySnapshot(),timerPolicy:this.timerPolicySnapshot({includeChildren:true}),matchmakingPolicy:this.matchmakingPolicySnapshot(),
       switchingTeam:this.switchingTeam,capabilities:this.capabilities(),transport:this.client.transportStatus?.()||null,
       controller:this.controller.status(),controlPolicy:this.controlPolicySnapshot(),
@@ -668,6 +775,7 @@ export class AgentSession extends EventEmitter {
       rooms:[...this.client.rooms.values()].filter(r=>this.ownedRooms.has(r.id)).map(r=>({
         id:r.id,teamId:this.roomTeamId(r.id),ended:r.ended,result:r.result || null,children:r.children,sheets:r.sheets,
         state:this.client.battleSnapshot?.(r.id) || null,
+        ...(r.ended && r.id.startsWith('battle-') ? {opening:observedOpening(r.battleLog,r.battle?.warnings)} : {}),
         choice:r.lastAction || null,clock:this.clock(r,'turn'),timer:this.client.timerStatus(r.id),recentEvents:r.battleLog.slice(-12),
         forfeit:r.forfeitPending || null,
       })),
@@ -847,6 +955,7 @@ export class AgentSession extends EventEmitter {
     check(this.ownedRooms.has(child) && this.ownedParents.has(parent) && this.ownedRooms.has(parent) && this.roomParents.get(parent)===parent && parentState?.children.includes(child),'Child battle is not linked to an owned authorized BO3 parent');
     check(!parentState.ended && Object.hasOwn(c.searchState?.games || {},parent),'BO3 parent is not live in the current server search state');
     const liveChildren=parentState.children.filter(id=>this.ownedRooms.has(id) && this.roomParents.get(id)===parent && !c.rooms.get(id)?.ended && c.rooms.get(id)?.epoch===c.epoch && c.rooms.get(id)?.request);
+    if(this.challengeOpponent)check(c.challengeChildMatches(child,parent),'Child battle participants differ from the named challenge');
     check(liveChildren.length===1 && liveChildren[0]===child && state?.epoch===c.epoch && state.request && !state.ended,'No unambiguous current live owned child battle request');
     check(!state.request.side?.name || normalized(state.request.side.name)===normalized(this.username),'Child battle request belongs to another player');
     check(!c.pendingForfeit(child),'BO3 forfeit was sent or is uncertain; await the official parent result');
@@ -1121,6 +1230,11 @@ export class AgentSession extends EventEmitter {
       return {authorizedSets:this.authorizedSets,searchesSent:this.searchesSent,remainingSets:this.authorizedSets-this.searchesSent,queued:false};
     }
     if (op === 'start') {
+      check(command.challengeOpponent===this.challengeOpponent,'Start must match the session’s named challenge opponent or ladder mode');
+      check((command.acceptIncomingChallenge===undefined?false:command.acceptIncomingChallenge)===this.acceptIncomingChallenge,'Start must match the configured incoming challenge mode');
+      const incomingOffer=this.acceptIncomingChallenge?c.currentIncomingChallenge():null;
+      if(this.acceptIncomingChallenge)check(incomingOffer,'No current incoming M-C BO3 offer from the bound opponent');
+      if(this.challengeOpponent)check(c.expectedUser===normalized(this.username) && c.searchState && !this.awaitingSet,'Named challenge requires the exact authenticated account and idle session');
       this.assertRestoredSetSettled();
       check(!this.controller.required||this.supervisor.status().enabled,'Enable the client deadline control policy while idle before searching');
       check(!this.supervisor.status().halted,'Control recovery halted further searches; review the failure and explicitly reset control policy while idle');
@@ -1132,16 +1246,26 @@ export class AgentSession extends EventEmitter {
       check(!c.searchPending && (!c.searchState || !c.searchState.searching.length && !Object.keys(c.searchState.games || {}).length), 'Search or set is still active or unacknowledged');
       if(this.excludeBots){const policy=this.matchmakingPolicySnapshot();check(policy.confirmed===true&&policy.serverAllowLadderBots===false,'Required bot exclusion lacks current authenticated server confirmation; no search sent');}
       if (!c.teamHash) { c.authorize('upload-team',{confirmed:true});c.uploadTeam(this.packed); }
+      if(this.acceptIncomingChallenge){
+        this.controller.assert(command.controllerLease);
+        check(!this.stopped && c.currentIncomingChallenge()===incomingOffer,'Incoming offer changed before acceptance');
+      }
       // Count before network I/O: uncertain sends must not queue extra sets.
-      c.authorize('search',{confirmed:true});
+      const startAction=this.acceptIncomingChallenge?'accept-challenge':this.challengeOpponent?'challenge-opponent':'search';
+      c.authorize(startAction,{confirmed:true});
       check(c.formats.split('|').some(entry => normalized(entry.split(',')[0]) === 'gen9championsvgc2026regmcbo3'), 'Live server has not advertised requested format');
       this.searchesSent++;this.awaitingSet=true;this.cancellation=null;
-      c.search();this.revision++;this.emit('change',{revision:this.revision,event:'search-sent'});
+      if(this.challengeOpponent)c.startChallenge(this.challengeOpponent);
+      else c.search();
+      this.revision++;this.emit('change',{revision:this.revision,event:this.acceptIncomingChallenge?'challenge-accept-sent':this.challengeOpponent?'challenge-sent':'search-sent'});
       return {status:'sent-not-acknowledged',searchesSent:this.searchesSent,authorizedSets:this.authorizedSets};
     }
     if (op === 'cancel-search') {
+      check(!this.acceptIncomingChallenge,'An incoming challenge acceptance cannot be cancelled or replayed');
       check(this.searchesSent>0,'This session has not started a search');
-      c.authorize('cancel-search',{confirmed:true});c.cancelSearch();
+      c.authorize(this.challengeOpponent?'cancel-challenge':'cancel-search',{confirmed:true});
+      if(this.challengeOpponent)c.cancelChallenge();
+      else c.cancelSearch();
       // Matchmaking emits a transient idle update before announcing a matched set.
       // Keep acquisition pending so cancellation cannot strand a racing battle.
       this.cancellation={requestedAt:this.now(),status:'sent-not-acknowledged'};

@@ -13,21 +13,27 @@ import {attachVerifiedReplay} from './replay-evidence.mjs';
 
 const {Teams}=createRequire(import.meta.url)('pokemon-showdown');
 
-async function previewFixture({replayAttacher}={}){
+async function previewFixture({replayAttacher,lateNamedOwnership=false}={}){
   const workspace=await mkdtemp(join(tmpdir(),'vgcm-preview-')),client=new EventEmitter(),room='battle-gen9championsvgc2026regmcbo3-60',state={sheets:{}};
   const team=[['Sylveon','Pixilate'],['Farigiraf','Armor Tail'],['Politoed','Drizzle'],['Golisopod','Emergency Exit'],['Kommo-o','Soundproof'],['Rillaboom','Grassy Surge']].map(([species,ability])=>({species,ability,level:50,nature:'Modest',evs:{hp:32,spa:32,spd:2},moves:['Protect']}));
   const teamId=createHash('sha256').update(Teams.pack(team)).digest('hex');
   client.state=()=>state;
-  const recorder=attachMetricsRecorder(client,{workspace,username:'Fixture',teamId,team,replayAttacher});
+  const session=lateNamedOwnership?{challengeOpponent:'opponent',ownedRooms:new Set()}:undefined;
+  const recorder=attachMetricsRecorder(client,{workspace,username:'Fixture',teamId,team,replayAttacher,session});
   const emit=(type,...data)=>client.emit('battle-event',{room,type,data});
   const pokemon=['Sylveon','Farigiraf','Politoed','Golisopod','Kommo-o','Rillaboom'].map((species,index)=>({ident:`p1: ${species}`,details:species+', L50',active:index<2,condition:'100/100'}));
   const request=request=>client.emit('request',{room,request});
   const preview=()=>request({rqid:1,teamPreview:true,maxChosenTeamSize:4,side:{id:'p1',name:'Fixture',pokemon}});
   const action=(status,actions=[{type:'team',order:[4,2,1,3]}],rqid=1)=>{state.lastAction={rqid,actions};client.emit('action-status',{room,status});};
   emit('gametype','doubles');emit('player','p1','Fixture');emit('player','p2','Opponent');
+  if(session){
+    state.id=room;
+    state.battleLog=['|gametype|doubles','|player|p1|Fixture','|player|p2|Opponent'];
+    session.ownedRooms.add(room);
+  }
   const start=()=>{emit('start');emit('switch','p1a: Sylveon','Sylveon, L50','100/100');emit('switch','p1b: Farigiraf','Farigiraf, L50','100/100');emit('switch','p2a: Target','Pikachu, L50','100/100');emit('turn','1');request({rqid:2,active:[],side:{id:'p1',name:'Fixture',pokemon:pokemon.slice(0,4)}});};
   const finish=async()=>{action('sent',[{type:'move',slot:1},{type:'move',slot:1}],2);action('accepted',[{type:'move',slot:1},{type:'move',slot:1}],2);emit('move','p1a: Sylveon','Protect','p1a: Sylveon');emit('win','Fixture');await recorder.flush();return {report:await getTeamReport({workspace,includeOperational:true}),evidence:await readGameEvidence({workspace,teamId,roomId:room})};};
-  return {workspace,client,room,teamId,recorder,emit,request,pokemon,preview,action,start,finish,close:async()=>{await recorder.close();await rm(workspace,{recursive:true,force:true});}};
+  return {workspace,client,room,state,teamId,recorder,emit,request,pokemon,preview,action,start,finish,close:async()=>{await recorder.close();await rm(workspace,{recursive:true,force:true});}};
 }
 
 test('preview choice order and selected/sent/accepted phases survive duplicate requests and canonical recording',async()=>{
@@ -39,6 +45,57 @@ test('preview choice order and selected/sent/accepted phases survive duplicate r
     assert.equal(preview.at(-1).evidence.type,'preview-transition');assert.equal(preview.at(-1).accepted,true);assert(!preview.some(value=>value.executed===true));
     assert.equal(report.games[0].quality.operational,false);assert.equal(report.selection.gamesWithSelection,1);
     assert.equal(f.recorder.status().recordingSchemaVersion,2);assert.equal(f.recorder.status().features.previewDecisionEvidence,true);
+  }finally{await f.close();}
+});
+
+test('named match ownership established at preview retains original player lines when neither player sends another update',async()=>{
+  const f=await previewFixture({lateNamedOwnership:true});
+  try{
+    f.preview();f.start();
+    const {evidence}=await f.finish();
+    assert.equal(f.recorder.status().state,'ready');assert.equal(evidence.complete,true);
+    assert.deepEqual((await listBattles({workspace:f.workspace}))[0].players,{p1:'Fixture',p2:'Opponent'});
+    assert.deepEqual(evidence.events.filter(e=>e.type==='player').map(e=>e.data),[['p1','Fixture'],['p2','Opponent']]);
+  }finally{await f.close();}
+});
+
+test('a named room header only recovers an intact pregame frame for both exact accounts',async t=>{
+  const game='|gametype|doubles',own='|player|p1|Fixture',foe='|player|p2|Opponent';
+  for(const [label,log,patch] of [
+    ['truncated frame',[own,foe]],
+    ['missing opponent',[game,own,'|player|p2|']],
+    ['foreign opponent',[game,own,'|player|p2|Another']],
+    ['shared user ID',[game,own,'|player|p2|Fixture']],
+    ['side reassignment',[game,'|player|p1|Other',own,foe]],
+    ['replayed frame',[game,own,foe,game,own,foe]],
+    ['started frame',[game,own,foe,'|start']],
+    ['native side conflict',[game,own,foe],{challengePlayerConflict:true}],
+    ['foreign room',[game,own,foe],{id:'battle-gen9championsvgc2026regmcbo3-61'}],
+    ['unidentified room',[game,own,foe],{id:undefined}],
+    ['full ring buffer',[game,own,foe,...Array(1997).fill('|rule|test')]],
+  ]) await t.test(label,async()=>{
+    const f=await previewFixture({lateNamedOwnership:true});try{
+      Object.assign(f.state,{battleLog:log},patch);
+      f.preview();f.start();await f.recorder.flush({savePending:true});
+      const evidence=await readGameEvidence({workspace:f.workspace,teamId:f.teamId,roomId:f.room});
+      assert.equal(evidence.complete,false);assert.equal(evidence.events.some(e=>e.type==='player'),false);
+      assert.equal(evidence.events.filter(e=>e.type==='request').at(0).request.side.name,'Fixture');
+    }finally{await f.close();}
+  });
+});
+
+test('first owned public event is captured once and the bound opponent stays fixed after preview',async()=>{
+  const f=await previewFixture({lateNamedOwnership:true});try{
+    f.state.request={side:{id:'p1',name:'Fixture'}};
+    f.state.battleLog.push('|teampreview|4');f.emit('teampreview','4');
+    f.preview();f.start();await f.recorder.flush({savePending:true});
+    const before=await readGameEvidence({workspace:f.workspace,teamId:f.teamId,roomId:f.room});
+    assert.equal(before.events.filter(event=>event.type==='teampreview').length,1);
+    assert.equal(before.events.filter(event=>event.type==='player').length,2);
+    f.emit('player','p2','Another Opponent');f.emit('win','Fixture');await f.recorder.flush({savePending:true});
+    assert.equal(f.recorder.status().lastError.reasonCode,'BATTLE_PLAYER_IDENTITY_MISMATCH');
+    const after=await readGameEvidence({workspace:f.workspace,teamId:f.teamId,roomId:f.room});
+    assert.equal(after.evidence.sha256,before.evidence.sha256);assert.equal(after.complete,false);
   }finally{await f.close();}
 });
 

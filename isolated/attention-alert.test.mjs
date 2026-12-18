@@ -52,3 +52,28 @@ test('failed alarm replacement retains the last successful evidence and reports 
   assert.deepEqual(alert.accept({state:'controller-attention',code:'aborted'}),{updated:true,preserved:false,code:'ATTENTION_ALERT_WRITE_FAILED'});
   assert.equal(alert.status().status,'monitoring');
 });
+
+test('verified timeout continuation clears the active alarm and preserves the original fault',async t=>{
+  const {alert}=await fixture(t),runId='fixture-run';
+  alert.accept({state:'controller-attention',runId,code:'deadline_exceeded',detectedAt:104,timeoutContinuation:'checking'});
+  assert.equal(alert.status().active,true);assert.equal(alert.status().status,'timeout-recovery-checking');
+  const waiting={state:'timeout-continuation-waiting',runId,parentId:parent,token:'PRIVATE'};
+  alert.accept(waiting);
+  assert.equal(alert.status().active,true);assert.equal(alert.status().status,'timeout-recovery-waiting');
+  const submitted={...waiting,state:'timeout-continuation-submitted'};
+  for(const wrong of [{runId:'other-run'},{parentId:parent+'1'}])assert.deepEqual(alert.accept({...submitted,...wrong}),{updated:false});
+  alert.accept(submitted);
+  const text=await readFile(alert.path,'utf8'),record=JSON.parse(text);
+  assert.equal(record.active,false);assert.equal(record.status,'timeout-recovery-submitted');
+  assert.equal(record.firstCode,'deadline_exceeded');assert.equal(record.firstDetectedAt,104);assert.equal(record.choiceAuthority,false);
+  assert.equal(record.manualContainment,undefined);assert(!text.includes('PRIVATE'));
+  assert.deepEqual(alert.accept(submitted),{updated:false});
+
+  alert.accept({state:'controller-attention',runId,code:'deadline_exceeded',detectedAt:908,timeoutContinuation:'checking'});
+  alert.accept(waiting);
+  alert.accept({state:'attention-required',runId,parentId:parent,manualContainment:manual()});
+  assert.equal(alert.status().active,true);assert.equal(alert.status().status,'attention-required');
+  assert.deepEqual(alert.accept(waiting),{updated:false},'stale wait cannot overwrite a manual handoff');
+  assert.deepEqual(alert.accept(submitted),{updated:false},'stale completion cannot clear a manual handoff');
+  assert.deepEqual(alert.status().manualContainment,manual());assert.equal(alert.status().firstDetectedAt,104);
+});

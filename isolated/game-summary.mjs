@@ -1,4 +1,6 @@
 // A bounded observation handoff between games, never current state or a plan.
+import {isDeepStrictEqual} from 'node:util';
+import {openingHistoryReconciled,safeObservedText as text} from '../showdown/protocol-action.mjs';
 const LIMIT=4096;
 const object=v=>v!==null&&typeof v==='object'&&!Array.isArray(v)&&Object.getPrototypeOf(v)===Object.prototype;
 const bytes=v=>Buffer.byteLength(JSON.stringify(v));
@@ -8,12 +10,20 @@ const canonical=(v,kind)=>{
   return typeof v==='string'?pattern.exec(v)?.[1].toLowerCase()??null:null;
 };
 const accountId=v=>typeof v==='string'?v.toLowerCase().replace(/[^a-z0-9]/gu,''):'';
-const unsafe=/(?:https?:\/\/|(?:battle|game-bestof3)-[a-z0-9-]+-[a-z0-9]+pw\b|\b(?:sk|sess)-[A-Za-z0-9_-]{12,}|(?:password|api[_ -]?key|credential|assertion|control[_ -]?lease|read[_ -]?receipt)\s*[:=]|[\u0000-\u001f\u007f])/iu;
-const text=(v,max=64)=>typeof v==='string'&&!unsafe.test(v)&&Buffer.byteLength(v)<=max?v:undefined;
 const finite=v=>typeof v==='number'&&Number.isFinite(v);
 const scalar=v=>v===null||typeof v==='boolean'||finite(v)||text(v)!==undefined;
 const pick=(value,keys)=>{const out={};if(object(value))for(const key of keys)if(own(value,key)&&scalar(value[key]))out[key]=value[key];return out;};
 const EVENT_TYPES=new Set(['turn','move','switch','drag','replace','-mega','-damage','-heal','faint','-status','-curestatus','-boost','-unboost','-setboost','-clearboost','-item','-enditem','-ability','-weather','-fieldstart','-fieldend','cant','-activate','-fail','-miss','-crit','-immune','win','tie']);
+function safeOpening(value) {
+  if (!object(value) || !Array.isArray(value.leads) || value.leads.length !== 4 ||
+      !Array.isArray(value.firstTurnActionEvents) || value.firstTurnActionEvents.length > 8 ||
+      !Number.isSafeInteger(value.omittedActionEvents) || value.omittedActionEvents < 0) return null;
+  if (value.leads.some(row => !object(row) || typeof row.slot!=='string' || !/^p[12][ab]$/u.test(row.slot) || !text(row.displayedSpecies)) ||
+      new Set(value.leads.map(row => row.slot)).size !== 4) return null;
+  const events = value.firstTurnActionEvents.filter(line => text(line,220) && /^\|(?:switch|drag|replace|move|cant|faint|-fieldstart)\|/u.test(line));
+  return {leads:value.leads.map(({slot,displayedSpecies}) => ({slot,displayedSpecies})),firstTurnActionEvents:events,
+    omittedActionEvents:value.omittedActionEvents + value.firstTurnActionEvents.length - events.length};
+}
 function condition(value){
   if(value===null)return null;if(typeof value==='string')return text(value);
   if(!object(value))return undefined;
@@ -77,10 +87,13 @@ export function preparePreviousGameSummary({state,gameId,parentId,teamId,account
       finalEventObserved:events.some(line=>official&&(result.type==='tie'?/^\|tie(?:\||$)/u.test(line):line===`|win|${result.winner}`)),fullGameHistory:false},
     result:official?{type:result.type,...(result.type==='win'?{winner:result.winner}:{}),outcome:result.type==='tie'?'tie':accountId(account)?accountId(result.winner)===accountId(account)?'win':'loss':'unknown'}:null,
     observed:observedSnapshot(board,omitted),events,omitted};
+  const opening=official && openingHistoryReconciled(board?.warnings) ? safeOpening(room.opening) : null;
+  if(opening)summary.opening=opening;
   // Drop whole optional observations, with explicit coverage counters. Never
   // truncate serialized facts or silently infer a value to make the budget.
-  while(bytes(summary)>LIMIT&&summary.events.length){summary.events.shift();omitted.events++;}
+  while(bytes(summary)>LIMIT&&summary.events.length>(opening ? 1 : 0)){summary.events.shift();omitted.events++;}
   if(bytes(summary)>LIMIT)for(const side of summary.observed?.sides??[])for(const mon of side.pokemon)if(mon.moves){omitted.moveNames+=mon.moves.length;delete mon.moves;}
+  while(bytes(summary)>LIMIT&&opening?.firstTurnActionEvents.length){opening.firstTurnActionEvents.pop();opening.omittedActionEvents++;}
   while(bytes(summary)>LIMIT){
     const side=(summary.observed?.sides??[]).find(s=>s.pokemon.some(mon=>!mon.active));if(!side)break;
     side.pokemon.splice(side.pokemon.findLastIndex(mon=>!mon.active),1);omitted.knownPokemon++;
@@ -92,14 +105,15 @@ export function preparePreviousGameSummary({state,gameId,parentId,teamId,account
 const ALLOWED=new Set(['kind','version','teamId','parentId','gameId','source','scope','status','officialResultVerified','snapshotFinalVerified','finalEventObserved','fullGameHistory','result','type','winner','outcome',
   'observed','turn','ownSide','field','weather','terrain','trickRoom','name','startedTurn','elapsedUpkeeps','durationWarning','duration','remainingTurns','min','max','includesCurrentTurnBeforeUpkeep',
   'sides','id','selectedTeamSize','teamSize','pokemon','species','fainted','item','itemKnown','identityConfidence','active','hp','current','precision','boosts','atk','def','spa','spd','spe','accuracy','evasion','moves',
-  'events','omitted','unselectedOrUnknown','knownPokemon','moveNames','fields']);
+  'events','omitted','unselectedOrUnknown','knownPokemon','moveNames','fields','opening','leads','slot','displayedSpecies','firstTurnActionEvents','omittedActionEvents']);
 /** Bounded, exact-scope retention also rejects external history/plan injection. */
 export function retainPreviousGameSummary(value,{teamId,parentId,currentGameId}={}){
   try{
     if(!object(value)||value.kind!=='previous-game-observations'||value.version!==1||value.teamId!==teamId||
       value.parentId!==canonical(parentId,'parent')||value.gameId===canonical(currentGameId,'game')||!canonical(value.gameId,'game')||value.gameId!==canonical(value.gameId,'game')||
       value.source?.scope!=='previous-game-only'||bytes(value)>LIMIT)return null;
-    const safe=(node,depth=0)=>depth<=10&&(node===null||typeof node==='boolean'||finite(node)||typeof node==='string'&&!unsafe.test(node)||
+    if(own(value,'opening') && (value.source.officialResultVerified!==true || !value.opening || !isDeepStrictEqual(safeOpening(value.opening),value.opening)))return null;
+    const safe=(node,depth=0)=>depth<=10&&(node===null||typeof node==='boolean'||finite(node)||typeof node==='string'&&text(node,Infinity)!==undefined||
       Array.isArray(node)&&node.length<=12&&node.every(v=>safe(v,depth+1))||object(node)&&Object.entries(node).every(([k,v])=>ALLOWED.has(k)&&safe(v,depth+1)));
     return safe(value)?structuredClone(value):null;
   }catch{return null;}

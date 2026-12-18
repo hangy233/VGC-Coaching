@@ -1,6 +1,7 @@
 import net from 'node:net';
 import {randomBytes, timingSafeEqual} from 'node:crypto';
-import {mkdir, open, readFile, unlink,chmod} from 'node:fs/promises';
+import {mkdir, open, readFile, unlink,chmod,lstat} from 'node:fs/promises';
+import {DatabaseSync} from 'node:sqlite';
 import {dirname,join,basename,resolve} from 'node:path';
 import {StringDecoder} from 'node:string_decoder';
 
@@ -11,6 +12,43 @@ const MAX_RESEARCH_SETTLE_RESULT = 1024*1024;
 const MAX_RESEARCH_SETTLE_REQUEST = MAX_RESEARCH_SETTLE_RESULT+16384;
 const requestLimit=command=>command?.op==='research-settle'?MAX_RESEARCH_SETTLE_REQUEST:MAX_REQUEST;
 const equal = (a,b) => typeof a === 'string' && /^[a-f0-9]{64}$/.test(a) && timingSafeEqual(Buffer.from(a),Buffer.from(b));
+
+function validDescriptor(descriptor, descriptorPath) {
+  const address = descriptor?.address;
+  const validAddress = typeof address === 'string' && (process.platform === 'win32'
+    ? /^\\\\\.\\pipe\\vgc-battle-[a-f0-9]{32}$/.test(address)
+    : resolve(dirname(address)) === resolve(dirname(descriptorPath)) && /^\.vgc-[a-f0-9]{16}\.sock$/.test(basename(address)));
+  return descriptor?.version === 1 && validAddress && typeof descriptor.sessionId === 'string' && /^[a-f0-9]{64}$/.test(descriptor.capability);
+}
+
+/** Serialize starters before login. The OS releases this private, data-free lock on process exit. */
+export async function reserveSessionStartup(descriptorPath) {
+  await mkdir(dirname(descriptorPath), {recursive:true});
+  const lock = new DatabaseSync(descriptorPath + '.startup-lock');
+  try {
+    lock.exec('BEGIN IMMEDIATE');
+    const stat = await lstat(descriptorPath).catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+    });
+    if (!stat) return lock;
+    if (stat.isFile() && stat.size > 0 && stat.size <= 4096) {
+      const text = await readFile(descriptorPath, 'utf8');
+      let previous;
+      try { previous = JSON.parse(text); } catch {}
+      if (validDescriptor(previous, descriptorPath) && Number.isInteger(previous.pid) && previous.pid > 0 && previous.pid <= 0x7fffffff) {
+        try { process.kill(previous.pid, 0); }
+        catch (error) {
+          if (error.code === 'ESRCH') throw Object.assign(new Error('The previous battle session process has exited. Reconcile its last search and rooms before removing its descriptor.'), {code:'STALE_SESSION_DESCRIPTOR'});
+        }
+      }
+    }
+    throw Object.assign(new Error('A battle session descriptor already exists. Check its owner before signing in.'), {code:'EEXIST'});
+  } catch (error) {
+    lock.close();
+    if (error.code === 'ERR_SQLITE_ERROR' && error.errcode === 5) throw Object.assign(new Error('Another battle session startup is in progress.'), {code:'SESSION_STARTING'});
+    throw error;
+  }
+}
 
 /** Only a local control capability is persisted. Never login credentials/assertions. */
 export async function serveLocalSession(session, {descriptorPath} = {}) {
@@ -78,8 +116,7 @@ export async function callLocalSession(descriptorPath, command, {timeoutMs=35000
     try {descriptor=JSON.parse(await readFile(descriptorPath,{encoding:'utf8',signal:lifetime.signal}));}
     catch {if(lifetime.signal.aborted)throw lifetime.signal.reason;throw new Error('No available battle session. Start showdown/session.mjs and sign in in your terminal.');}
     if(lifetime.signal.aborted)throw lifetime.signal.reason;
-    const validAddress=typeof descriptor?.address==='string' && (process.platform==='win32' ? /^\\\\\.\\pipe\\vgc-battle-[a-f0-9]{32}$/.test(descriptor.address) : resolve(dirname(descriptor.address))===resolve(dirname(descriptorPath)) && /^\.vgc-[a-f0-9]{16}\.sock$/.test(basename(descriptor.address)));
-    if(descriptor?.version!==1 || !validAddress || !/^[a-f0-9]{64}$/.test(descriptor.capability) || typeof descriptor.sessionId!=='string')throw new Error('Invalid local session descriptor');
+    if(!validDescriptor(descriptor,descriptorPath))throw new Error('Invalid local session descriptor');
     return await new Promise((resolve,reject)=>{
       const socket=net.createConnection(descriptor.address);
       const decoder=new StringDecoder('utf8');let response='',done=false;

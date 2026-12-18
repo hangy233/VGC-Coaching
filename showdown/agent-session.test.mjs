@@ -5,6 +5,7 @@ import {createRequire} from 'node:module';
 import {readFileSync} from 'node:fs';
 import {ShowdownClient} from './client.mjs';
 import {AgentSession} from './agent-session.mjs';
+import {UNRECONCILED_ROOM_HISTORY} from './protocol-action.mjs';
 
 const room='battle-gen9championsvgc2026regmcbo3-7', parent='game-bestof3-gen9championsvgc2026regmcbo3-7';
 function fixture({autoReady=true,authorizedSets=1,packed='Species|item|ability|move',...replayOptions}={}) {
@@ -23,6 +24,23 @@ function fixture({autoReady=true,authorizedSets=1,packed='Species|item|ability|m
 }
 
 function previewRequest(f,rqid=1){f.request({rqid,teamPreview:true,maxChosenTeamSize:4,active:undefined,side:{id:'p2',name:'FixturePlayer',pokemon:Array.from({length:6},(_,i)=>({ident:`p2: Preview ${i+1}`,details:'Politoed, L50',condition:'100/100',active:false}))}});}
+test('owned closed child status exposes safe displayed opening only for reconciled history',async()=>{
+  const f=fixture({autoReady:false});
+  try {
+    await f.start();
+    const lines=['|start',...['p1a','p1b','p2a','p2b'].map(slot=>'|switch|'+slot+': Named|Pikachu, L50|100/100'),'|turn|1',
+      '|move|p1a: credential=NEVER|Protect|p1a: Named','|move|p2a: Named|Protect|p2a: Named'];
+    f.client.receive('>'+room+'\n'+lines.join('\n'));
+    const child=()=>f.session.snapshot().rooms.find(row=>row.id===room);
+    assert.equal(child().opening,undefined);
+    f.client.receive('>'+room+'\n|win|Opponent');
+    const opening=child().opening;assert.deepEqual(opening.leads[0],{slot:'p1a',displayedSpecies:'Pikachu'});
+    assert.equal(opening.omittedActionEvents,1);assert.equal(opening.firstTurnActionEvents.length,1);
+    assert(!JSON.stringify(opening).includes('NEVER'));
+    f.client.state(room).battle.warnings.push(UNRECONCILED_ROOM_HISTORY);
+    assert.equal(child().opening,null);assert.equal(child().result.winner,'Opponent');
+  } finally { f.session.dispose(); }
+});
 const previewIntent=()=>({objective:'Use the explicitly selected opening.',risk:'If control is contested retain independent progress.',preserveIds:['selected-reserve'],nextTurnCondition:'Convert into the reserve first useful action.',unverified:['Opposing selected four.']});
 
 // Actual A8 chronology/error and retained side conditions; the discarded raw

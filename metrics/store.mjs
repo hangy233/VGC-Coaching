@@ -294,6 +294,13 @@ export async function saveBattle({ workspace, record, metadataOnly = false }) {
     if (existing && (existing.username.toLowerCase() !== incoming.username.toLowerCase() || existing.ownSide !== incoming.ownSide)) {
       fail('the same room/team is already attributed to another player or side');
     }
+    const account = speciesKey(incoming.username);
+    const playerIds = {p1: speciesKey(incoming.players.p1), p2: speciesKey(incoming.players.p2)};
+    if (!account || (playerIds[incoming.ownSide] && playerIds[incoming.ownSide] !== account) ||
+        playerIds[incoming.ownSide === 'p1' ? 'p2' : 'p1'] === account ||
+        (existing && ['p1','p2'].some(side => playerIds[side] && existing.players[side] && playerIds[side] !== speciesKey(existing.players[side])))) {
+      fail('player identity differs from the registered game');
+    }
     const preserve = Boolean(existing?.completed && existing.quality.complete && (!incoming.completed || !incoming.quality.complete || incoming.turns < existing.turns));
     const selected = metadataOnly ? existing : preserve ? mergeKnownFacts(incoming, existing) : mergeKnownFacts(existing, incoming);
     const merged = {

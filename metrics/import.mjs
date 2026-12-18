@@ -137,7 +137,16 @@ export function collectBattleEvents(values,{defaultRoom}={}) {
         // Keep those observed identities as a fallback when the resent history
         // omits them; they do not represent repeated battle actions.
         data.priorPlayers||=new Map();
-        for(const event of data.events)if(event.type==='player'&&['p1','p2'].includes(event.data?.[0]))data.priorPlayers.set(event.data[0],event);
+        data.priorIdentityMap||=new Map();
+        for(const event of data.events){
+          if(event.type==='player'&&['p1','p2'].includes(event.data?.[0])&&normalized(event.data[1])){
+            data.priorPlayers.set(event.data[0],event);
+            data.priorIdentityMap.set(JSON.stringify(['player',event.data[0],normalized(event.data[1])]),event);
+          }else if(event.type==='request'&&event.request?.side){
+            const {id,name}=event.request.side;
+            data.priorIdentityMap.set(JSON.stringify(['request',id,normalized(name)]),{type:'request',request:{side:{id,name}}});
+          }
+        }
         data.events=[];data.warnings.push('Replayed server history reconciled at its new gametype marker.');
       }
       data.events.push({type:value.type,data:value.data.map(x=>String(x)),at:value.at});
@@ -145,9 +154,11 @@ export function collectBattleEvents(values,{defaultRoom}={}) {
   }
   for(const data of rooms.values()){
     if(data.priorPlayers){
-      const known=new Set(data.events.filter(event=>event.type==='player').map(event=>event.data?.[0]));
+      const known=new Set(data.events.filter(event=>event.type==='player'&&normalized(event.data?.[1])).map(event=>event.data[0]));
       data.events.unshift(...[...data.priorPlayers].filter(([side])=>!known.has(side)).map(([,event])=>event));
       delete data.priorPlayers;
+      data.priorIdentities=[...data.priorIdentityMap.values()];
+      delete data.priorIdentityMap;
     }
     if(data.result&&!data.events.some(e=>['win','tie'].includes(e.type)))data.events.push(data.result);
   }
@@ -222,12 +233,11 @@ export async function importBattleFiles({workspace,files,username,teamFile,teamI
   const savedTeamFile=await saveMetricsTeamSnapshot({workspace,...registration});
   const saved=[],skipped=[];
   for(const [roomId,data]of rooms){
-    const observedName=data.events.find(e=>e.type==='request'&&normalized(e.request?.side?.name)===normalized(username));
-    const ownSide=observedName?.request.side.id||data.events.find(e=>e.type==='player'&&normalized(e.data[1])===normalized(username))?.data[0];
-    if(!ownSide){skipped.push({roomId,reason:'Username not observed in battle'});continue;}
-    if(data.sheets[ownSide]&&!compatibleSheet(registration.team,data.sheets[ownSide])){skipped.push({roomId,reason:'Observed team sheet differs from supplied team version'});continue;}
     const entry=index.get(roomId);
-    const record=analyzeBattle({roomId,username,teamId:registration.teamId,team:registration.team,events:data.events,parentId:entry?.parentId||null,metadata:{source:'local-import',operational:!!entry?.operational}});
+    const record=analyzeBattle({roomId,username,teamId:registration.teamId,team:registration.team,events:data.events,priorIdentities:data.priorIdentities,parentId:entry?.parentId||null,metadata:{source:'local-import',operational:!!entry?.operational}});
+    const ownSide=record.ownSide;
+    if(!ownSide){skipped.push({roomId,reason:'Username not observed unambiguously in battle'});continue;}
+    if(data.sheets[ownSide]&&!compatibleSheet(registration.team,data.sheets[ownSide])){skipped.push({roomId,reason:'Observed team sheet differs from supplied team version'});continue;}
     const opponentSide=record.ownSide==='p1'?'p2':'p1';
     if(!record.players[opponentSide]&&typeof entry?.opponent==='string')record.players[opponentSide]=entry.opponent;
     record.team=registration.descriptor;

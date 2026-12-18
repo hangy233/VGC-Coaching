@@ -134,6 +134,7 @@ test('MCP controls a persistent terminal-owned session with token freshness and 
     const nextParent='game-bestof3-gen9championsvgc2026regmcbo3-124',nextRoom='battle-gen9championsvgc2026regmcbo3-125';
     live.receive(`|updatesearch|${JSON.stringify({searching:[],games:{[nextParent]:'Fixture vs Opponent'}})}`);
     live.receive(`>${nextParent}\n|uhtml|game|<a href="/${nextRoom}">Game 1</a>`);
+    live.receive(`>${nextRoom}\n|player|p1|Opponent\n|player|p2|Fixture`);
     live.receive(`>${nextRoom}\n|request|${JSON.stringify({rqid:9,active:[{moves:[{move:'Protect',pp:10,target:'self'}]},{moves:[{move:'Protect',pp:10,target:'self'}]}],side:{id:'p2',name:'Fixture',pokemon:[{active:true,condition:'100/100'},{active:true,condition:'100/100'}]}})}`);
     const beforeForfeit=decode(await call('battle_status')).result.actions[0];
     for(const args of [{confirmed:true,room:nextParent},{confirmed:false,commandId:'no-confirm',room:nextParent},{confirmed:true,commandId:'wrong-room',room:nextRoom},{confirmed:true,commandId:'raw',room:nextParent,command:'/forfeit'}])assert((await call('battle_forfeit',args)).isError);

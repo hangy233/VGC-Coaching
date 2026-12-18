@@ -184,6 +184,38 @@ exit and rechecks the review fingerprint. A win or idle server is not a complete
 review. See the [operator workflow](showdown/AGENT-WORKFLOW.md) and
 [mandatory cycle](skills/champions-mc-matchups/references/headless-battle-cycle.md).
 
+### Play against the agent as your battle partner
+
+Use two Showdown accounts for an unrated M-C doubles BO3. The runner plays the
+approved team on one account. Sign in to the other account in your browser to
+choose your own team and moves. This also works with a friend's account as the
+opponent. The runner controls one side of the set.
+
+1. Follow the [one-set launcher workflow](isolated/README.md#run-one-explicitly-authorized-bo3).
+   At the `START_LIVE` prompt, open a second terminal and start the native
+   session. Replace `AgentAccount`, the team path and `practicepartner` with
+   the approved account, team and opponent's Showdown ID.
+
+   ```bash
+   npm run battle:session -- AgentAccount --team teams/YOUR_TEAM.txt --sets 1 --manual-ready --challenge-opponent practicepartner
+   ```
+
+2. Add `"challengeOpponent": "practicepartner"` to the launcher's existing
+   one-set scope. Use the opponent's lowercase alphanumeric ID. Release
+   `START_LIVE` once the authenticated session and scope match.
+3. After preflight passes, release `START_SEARCH`. The agent sends the named
+   challenge. On the partner account, open the invitation, select your team and
+   accept.
+
+**To send the invitation from your browser**, add `--accept-incoming-challenge`
+to the native command and `"acceptIncomingChallenge": true` to the same scope.
+At `START_SEARCH`, open the agent's DM, choose **Challenge**, select
+**[Gen 9 Champions] VGC 2026 Reg M-C (Bo3)** and your team, and send. Release
+the gate when `battle_status.incomingChallenge` shows your partner ID as
+`opponent`, the agent's ID as `account`, and `gen9championsvgc2026regmcbo3`
+as `format`. The runner's owned `battle_start` call accepts that invitation.
+For ladder matchmaking, omit both challenge flags and scope fields.
+
 ## Coaching skills
 
 | Maintained source | Purpose |
@@ -232,7 +264,10 @@ npm run test:isolated
 ```
 
 Tests cover contracts and mechanics; they do not establish live ladder quality.
-Rules use a deliberately pinned [Showdown snapshot](https://github.com/smogon/pokemon-showdown/tree/a5df8274e85b0889bf2a9b3422a08b39732374fc).
+The live M-C workflow and default validator use the [historical M-C Showdown snapshot](https://github.com/smogon/pokemon-showdown/tree/a5df8274e85b0889bf2a9b3422a08b39732374fc).
+For M-D teams, pass `gen9championsvgc2026regmd` or `gen9championsvgc2026regmdbo3`
+to `validate_pokemon` or `validate_team`. Both use the separate
+[December 2 M-D Showdown snapshot](https://github.com/smogon/pokemon-showdown/tree/362d3972f02ecc7a1cf69de7d4415e37754202df).
 Review dependency/rule updates and both package files together.
 
 Read [architecture](docs/ARCHITECTURE.md) for current responsibilities and data

@@ -27,6 +27,12 @@ authenticated current server setting is unknown or allows bots. This uses
 Showdown's server-designated bot classification, not opponent-name guesses, and
 does not establish that every remaining opponent is human.
 
+### Practice with a friend
+
+For an unrated set, add `--challenge-opponent USER` and set `challengeOpponent` to the same Showdown user ID in the one-set runner scope. Releasing `START_SEARCH` sends that player a challenge. An already accepted friend request carries over between sessions.
+
+To receive the invitation instead, also add `--accept-incoming-challenge` and set `acceptIncomingChallenge` to `true` in the scope. Hold the runner at `START_SEARCH` while your friend opens your DM, taps **Challenge**, selects **[Gen 9 Champions] VGC 2026 Reg M-C (Bo3)** and their team, and sends the invitation. Release the gate when `battle_status.incomingChallenge` shows that friend, your account, and `gen9championsvgc2026regmcbo3`. The native client checks the invitation again before accepting. A DM saying someone wants to battle can remain visible after an invitation clears.
+
 ### Optional Windows saved login
 
 The user may personally add a generic credential in **Credential Manager → Windows Credentials**:
@@ -38,6 +44,8 @@ The user may personally add a generic credential in **Credential Manager → Win
 `ACCOUNT_ID` is the lowercase account name with non-alphanumeric characters removed. Start the same command with `--saved-login`. The broker reads only that exact credential, checks its account and submits a fresh challenge to the official endpoint. The password and assertion do not enter model context or repository files. A missing/mismatched credential or failed login ends the attempt without automatic retry.
 
 Saved credentials grant no search, reconnect or additional battle allowance. Without `--saved-login`, the normal hidden terminal prompt remains available.
+
+Startup checks for a previous local session before connecting. `SESSION_STARTING` means another launcher is signing in. `STALE_SESSION_DESCRIPTOR` means the previous descriptor records a PID the operating system confirms has exited. Reconcile that session's last search and rooms before clearing its exact descriptor and starting an authorized login. An existing descriptor with uncertain ownership is preserved and returns `EEXIST`.
 
 ## Exclusive controller and deadline watchdog
 

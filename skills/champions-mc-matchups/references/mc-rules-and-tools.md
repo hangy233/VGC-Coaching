@@ -301,8 +301,13 @@ unverified until a supported build is connected. Check form, ability, and other
 required inputs as well.
 Do not silently omit it, claim it was included, or bypass the MCP with a direct
 calculator. Record the actual MCP inputs and results for numerical claims.
-Account for the actual number of targets, Eruption's current-HP power, consumed
-items, accuracy, critical hits, and pre-existing chip where the MCP supports them.
+Account for the actual number of targets, consumed items, accuracy, critical
+hits and pre-existing chip where the MCP supports them. When removal depends
+on Eruption or Water Spout, check the user's HP immediately before it moves.
+A sample where the faster foe slept or attacked only the partner cannot establish
+power after a wake, spread hit or retarget into the user. Compare fixed-power
+coverage against its actual recipient and field, or preserve the spread attack
+when denial protects its power or the reduced damage still earns the needed progress.
 Report replay HP changes as observed evidence, not as calculated damage ranges
 or proof of a guaranteed KO. Reconcile raw damage and KO labels with intact
 Focus Sash, Sturdy, and other survival mechanics; a raw OHKO label does not

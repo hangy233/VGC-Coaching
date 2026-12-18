@@ -87,6 +87,13 @@ choice. Generic exposure alone triggers no research; retain ordinary independent
 chip and purposeful partner-loss trades when delivered progress preserves a
 usable continuation, without requiring every actor to survive.
 
+When our single-target denial can cover either foe, compare its recipients.
+If one foe is nearly down and the other can survive the partner's attack and
+KO both allies with a spread move, compare denying the spread user while the
+partner attacks the weakened foe. Check that denial applies and the partner can
+act in time. Keep the original targets if removal is secure or the surviving
+board gives the reserve a useful trade. A sampled KO settles only its trajectory.
+
 After an observed Protect erases the pair, recovery restores its target while
 spending a contributor, or setup keeps advancing, begin with the failed
 conversion: **what does this pair change about the next heal, boost or attack?**
@@ -118,6 +125,13 @@ the opposing setter's eligible action. Check denial/removal or name the useful
 continuation if control is cancelled. A warning or attempted action proves no
 continuation or execution; known ineligibility needs no invented branch.
 
+For Trick Room, count successful uses in order. With Room already active,
+the first use ends it and a second use that turn starts a fresh five-turn
+duration, including that turn. If you want Room gone, compare attacking while
+their setter removes it with using Trick Room yourself if they attack or Protect.
+If one setter is stopped before moving, only the other setter changes the field.
+Name which attacker gets the next useful move in each resulting field.
+
 ### Resolve recipients and entry
 
 As the final semantic check, match each named intended move to the selected
@@ -143,6 +157,12 @@ an attack into the original recipient establishes no damage into its replacement
 A useful other hit or purposeful trade can justify retaining the pair, and the
 foe can stay in. Compare these branches without assuming a switch, forcing a
 retarget, enumerating every reserve or adding a routine research call.
+A sampled or observed denial can turn two selected attacks into this sole-hit
+case. Recompute delivered contributions first, then apply the recipient check
+to the surviving cleanup attack, even against a one-HP target or threatened
+revival. The denied partner attack or an earned entry alone does not cover an
+eligible immune switch. Retain a useful delivered trade and its usable answer;
+this adds neither a forced retarget nor another query or simulated outcome.
 Distinguish current form/ability from the selected transformation's resulting
 exposure. Resolve entry-triggered copied abilities before crediting priority
 denial or protection; a registered reserve and the possible copy remain
@@ -157,11 +177,15 @@ Check reactive stat effects on recipients on both sides, including plausible
 opposing ally-targeted support. Resolve the recipient's resulting form/ability
 and the support's order before the required-actor and removal tests: a nominal
 drop can strengthen that ally, and priority protection on our side does not deny
-their ally-targeted action. Use the changed stats in material checks rather than
-an unboosted benchmark. Contrast support aimed at our protected side and an
-ordinary recipient whose ability does not reverse the drop; neither gains the
-same boost. When a damaging move has a possible opposing stat drop, carry the
-boosted foe's plausible attack/control and the no-drop branch into the
+their ally-targeted action. When survival depends on this interaction, read the
+returned events in order: support target's side and identity, effective boost,
+then attack into the needed actor. Support aimed across the field, a boost after
+the hit, or an unchanged stat leaves survival against the boosted hit untested.
+Give observed order under comparable conditions precedence over a sampled
+spread, allowing for ties and changed conditions. If the branch remains open,
+compare protecting or withdrawing the exposed actor, eligible denial, or a trade
+with independent partner progress. When a damaging move has a possible opposing
+stat drop, carry the boosted foe's plausible attack/control and the no-drop branch into the
 delivery/remaining-answer test. Compare a useful different
 recipient, single-target or type-stable pressure, protection or denial when the
 reaction breaks the payoff. Retain the attack when necessary removal, delivered
@@ -182,6 +206,11 @@ A current field icon or empty current-type card does not settle that
 branch; a registered unconfirmed reserve remains a hypothesis. Compare staying in
 too. Successful field activation establishes that field, not either actor's
 survival or attack delivery: the other foe's eligible action still matters.
+Before setting weather, check which active foe can use it on that turn. Include
+ability-converted attacks and their actual recipients. If the foe gains immediate
+spread damage while our intended beneficiary is absent or depends on a later
+entry, compare a direct move by the setter. Keep weather when a surviving ally
+can use it in time or its defensive effect covers the immediate reply.
 Before calling a setter entry a renewal, compare the field before entry with
 the actual setting event. Identical active weather or terrain retains its observed
 age; entry alone starts no new duration. A new activation after expiry or an
@@ -290,6 +319,16 @@ forgoes partner progress shown in the existing sample, name what protection
 preserves and its first useful action. A new chip or gamble label supplies no
 recovery. Retained evidence stays conditional; it does not qualify an untested
 revision or require another live outcome.
+
+When a revision Protects or withdraws the actor lost in a sample, do not inherit
+the other actor's sampled success. Reassign the needed attack, control or entry
+to the actor now exposed, then check both foes' compatible retargeting and
+spread-plus-targeted pressure before crediting its delivery or first useful
+action. Protecting one actor can move the dependency to its partner or entrant.
+A retargeting risk label alone supplies neither the action nor a purposeful
+loss payoff. Retain useful delivered partner progress and trades that leave a
+usable answer; both actors need not survive. This uses the existing bounded
+comparison and research allowance, not another routine query or outcome.
 
 Compare protection of the required actor, a checked recipient, eligible actual
 denial and useful partner progress, or a purposeful post-faint payoff: the actual

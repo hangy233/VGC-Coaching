@@ -1,13 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {EventEmitter} from 'node:events';
+import {spawnSync} from 'node:child_process';
 import {Writable} from 'node:stream';
 import {mkdtemp,writeFile,readFile,readdir,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {runSession,parseSessionArgs} from './session.mjs';
 import {ShowdownClient} from './client.mjs';
-import {callLocalSession} from './local-bridge.mjs';
+import {callLocalSession,reserveSessionStartup} from './local-bridge.mjs';
 
 // Self-contained native Champions team; no dependence on a user's untracked files.
 const TEAM = `Golisopod-Mega @ Golisopite
@@ -108,12 +109,12 @@ class SyntheticClient extends ShowdownClient {
   close() {this.closeCalls++;this.connected=false;this.authenticated=false;this.emit('disconnected');}
 }
 
-async function fixture({login=async()=>ASSERTION,disconnectDuringSetup=false,autoReady=true,loginMethod='terminal',onLifecycle=()=>{}}={}) {
+async function fixture({login=async()=>ASSERTION,disconnectDuringSetup=false,autoReady=true,loginMethod='terminal',challengeOpponent,friendRequest=false,onLifecycle=()=>{}}={}) {
   const directory=await mkdtemp(join(tmpdir(),'vgc-session-'));
   const teamFile=join(directory,'team.txt'),descriptorPath=join(directory,'control.json');
   await writeFile(teamFile,TEAM);
   const tty=terminal(),signals=new EventEmitter(),loginCalls=[],brokerOptions=[];let client;
-  const options={username:'FixturePlayer',teamFile,descriptorPath,authorizedSets:1,autoReady,loginMethod,input:tty.input,output:tty.output,signals,onLifecycle,
+  const options={username:'FixturePlayer',teamFile,descriptorPath,authorizedSets:1,autoReady,loginMethod,challengeOpponent,friendRequest,input:tty.input,output:tty.output,signals,onLifecycle,
     brokerFactory:configuration=>{brokerOptions.push(configuration);return {login:async context=>{loginCalls.push({username:context.username,origin:context.origin});assert.equal(context.challenge,CHALLENGE);return login(context);}};},
     clientFactory:configuration=>{
       client=new SyntheticClient(configuration);
@@ -253,6 +254,93 @@ test('disconnect during asynchronous bridge setup is observed and removes the de
   }finally{await f.cleanup();}
 });
 
+test('stale, live and unidentifiable descriptors are preserved before saved authentication',async()=>{
+  const directory=await mkdtemp(join(tmpdir(),'vgc-preauth-session-'));
+  const teamFile=join(directory,'team.txt'),descriptorPath=join(directory,'control.json');
+  try {
+    await writeFile(teamFile,TEAM);
+    const child=spawnSync(process.execPath,['-e',''],{windowsHide:true});
+    assert.equal(child.status,0);
+    const address=process.platform==='win32'?'\\\\.\\pipe\\vgc-battle-'+'a'.repeat(32):join(directory,'.vgc-'+'a'.repeat(16)+'.sock');
+    const previous={version:1,sessionId:'fixture',address,capability:'b'.repeat(64)};
+    for (const [bytes,code] of [
+      [JSON.stringify({...previous,pid:child.pid}),'STALE_SESSION_DESCRIPTOR'],
+      [JSON.stringify({...previous,pid:process.pid}),'EEXIST'],
+      ['{"sessionId":"partial","pid":12345}','EEXIST'],
+      ['{','EEXIST'],
+    ]) {
+      const tty=terminal(),signals=new EventEmitter(),phases=[];let client,loginCalls=0;
+      await writeFile(descriptorPath,bytes);
+      await assert.rejects(deadline(runSession({username:'FixturePlayer',teamFile,descriptorPath,loginMethod:'windows-credential-manager',
+        input:tty.input,output:tty.output,signals,onLifecycle:phase=>phases.push(phase),
+        clientFactory:options=>(client=new SyntheticClient(options)),brokerFactory:()=>({login:async()=>{loginCalls++;return ASSERTION;}})})),{code});
+      assert.equal(await readFile(descriptorPath,'utf8'),bytes);
+      assert.equal(client.connectCalls,0);assert.equal(loginCalls,0);assert.equal(client.commands.length,0);
+      assert.equal(client.connected,false);assert.equal(signals.eventNames().length,0);
+      assert.equal(client.listenerCount('disconnected'),0);assert.deepEqual(phases,['end']);
+      assert(!tty.rendered().includes('MCP battle controls are ready'));
+    }
+  } finally { await rm(directory,{recursive:true,force:true}); }
+});
+
+test('a second starter cannot authenticate while the first login is pending',async()=>{
+  let finishLogin;
+  const f=await fixture({loginMethod:'windows-credential-manager',login:()=>new Promise(resolve=>{finishLogin=resolve;})});
+  try {
+    await deadline(f.tty.until(/Sign in as FixturePlayer/));
+    let secondClient,secondLogins=0;
+    await assert.rejects(deadline(runSession({...f.options,
+      clientFactory:options=>(secondClient=new SyntheticClient(options)),
+      brokerFactory:()=>({login:async()=>{secondLogins++;return ASSERTION;}})})),{code:'SESSION_STARTING'});
+    assert.equal(secondClient.connectCalls,0);assert.equal(secondLogins,0);assert.equal(secondClient.commands.length,0);
+    await assert.rejects(readFile(f.descriptorPath),/ENOENT/);
+    finishLogin(ASSERTION);
+    await deadline(f.tty.until(/MCP battle controls are ready/));
+    assert.equal(f.loginCalls.length,1);assert.equal(f.client().commands.length,0);
+  } finally { await f.cleanup(); }
+});
+
+test('cancellation during reservation and at setup boundaries prevents subsequent connection or credential use',async()=>{
+  const directory=await mkdtemp(join(tmpdir(),'vgc-cancel-startup-'));
+  const teamFile=join(directory,'team.txt'),descriptorPath=join(directory,'control.json');
+  try {
+    await writeFile(teamFile,TEAM);
+    for(const boundary of ['reservation','before-connect','before-authenticate']){
+      const signals=new EventEmitter(),tty=terminal(),phases=[];let client,logins=0;
+      await deadline(runSession({username:'FixturePlayer',teamFile,descriptorPath,loginMethod:'windows-credential-manager',input:tty.input,output:tty.output,signals,
+        clientFactory:options=>{
+          client=new SyntheticClient(options);
+          if(boundary==='reservation')queueMicrotask(()=>signals.emit('SIGTERM'));
+          return client;
+        },
+        brokerFactory:()=>({login:async()=>{logins++;return ASSERTION;}}),
+        onLifecycle:phase=>{phases.push(phase);if(phase===boundary)signals.emit('SIGTERM');},
+      }));
+      assert.equal(client.connectCalls,boundary==='before-authenticate'?1:0);
+      assert.equal(logins,0);assert.equal(client.commands.length,0);
+      assert.equal(phases.at(-1),'end');assert(!phases.includes('after-authenticate'));
+      if(boundary==='reservation')assert.deepEqual(phases,['end']);
+      assert.equal(signals.eventNames().length,0);
+      await assert.rejects(readFile(descriptorPath),/ENOENT/);
+      const next=await reserveSessionStartup(descriptorPath);
+      next.close();
+    }
+  } finally { await rm(directory,{recursive:true,force:true}); }
+});
+
+test('an exited startup owner releases the operating-system lock without publishing controls',async()=>{
+  const directory=await mkdtemp(join(tmpdir(),'vgc-abandoned-startup-'));
+  const descriptorPath=join(directory,'control.json');
+  try {
+    const source="const {reserveSessionStartup}=await import(process.argv[1]);globalThis.pending=await reserveSessionStartup(process.argv[2]);process.exit(0)";
+    const child=spawnSync(process.execPath,['--input-type=module','-e',source,new URL('./local-bridge.mjs',import.meta.url).href,descriptorPath],{windowsHide:true,encoding:'utf8'});
+    assert.equal(child.status,0,child.stderr);
+    await assert.rejects(readFile(descriptorPath),/ENOENT/);
+    const next=await reserveSessionStartup(descriptorPath);
+    next.close();
+  } finally { await rm(directory,{recursive:true,force:true}); }
+});
+
 test('existing session descriptor is preserved and failed setup still closes the new client',async()=>{
   const directory=await mkdtemp(join(tmpdir(),'vgc-existing-session-')),teamFile=join(directory,'team.txt'),descriptorPath=join(directory,'control.json');
   const previous='{"sessionId":"previous-session","pid":12345}',tty=terminal(),signals=new EventEmitter();let client;
@@ -290,6 +378,47 @@ test('unknown login methods fail before any broker, client, or connection',async
   await assert.rejects(runSession({username:'FixturePlayer',teamFile:'unused-team.txt',loginMethod:'automatic',input:tty.input,output:tty.output,
     brokerFactory:()=>{touched=true;},clientFactory:()=>{touched=true;}}),/Unsupported login method/);
   assert.equal(touched,false);
+});
+
+test('named session validates its opponent and separate friend request before startup',async()=>{
+  const base=['FixturePlayer','--team','approved-team.txt','--manual-ready'];
+  assert.equal(parseSessionArgs([...base,'--challenge-opponent','Fixture Opponent']).challengeOpponent,'fixtureopponent');
+  const options=parseSessionArgs([...base,'--friend-request','--challenge-opponent','Other_Trainer']);
+  assert.equal(options.challengeOpponent,'othertrainer');
+  assert.equal(options.friendRequest,true);
+  const incoming=parseSessionArgs([...base,'--accept-incoming-challenge','--challenge-opponent','Other_Trainer']);
+  assert.equal(incoming.challengeOpponent,'othertrainer');
+  assert.equal(incoming.acceptIncomingChallenge,true);
+  for(const args of [
+    ['--friend-request'],
+    ['--accept-incoming-challenge'],
+    ['--challenge-opponent'],
+    ['--challenge-opponent','Fixture Player'],
+    ['--challenge-opponent','---'],
+    ['--challenge-opponent','Other,Trainer'],
+    ['--challenge-opponent','Other\nTrainer'],
+    ['--challenge-opponent','Other','--challenge-opponent','Third'],
+    ['--challenge-opponent','Other','--exclude-bots'],
+    ['--challenge-opponent','Other','--recover-set','game-bestof3-gen9championsvgc2026regmcbo3-123'],
+  ])assert.throws(()=>parseSessionArgs([...base,...args]));
+  await assert.rejects(runSession({username:'FixturePlayer',teamFile:'unused.txt',friendRequest:true}),/needs --challenge-opponent/);
+  await assert.rejects(runSession({username:'FixturePlayer',teamFile:'unused.txt',acceptIncomingChallenge:true}),/needs --challenge-opponent/);
+});
+
+test('named session signs in without starting a match and sends only an explicitly requested friend command',async()=>{
+  for(const friendRequest of [false,true]){
+    const f=await fixture({challengeOpponent:'Fixture Opponent',friendRequest,autoReady:false});
+    try{
+      await deadline(f.tty.until(/Direct challenges are restricted to fixtureopponent/));
+      const status=await callLocalSession(f.descriptorPath,{id:'named-status',op:'status'});
+      assert.equal(status.ok,true);
+      assert.equal(status.result.challengeOpponent,'fixtureopponent');
+      assert.equal(status.result.searchesSent,0);
+      assert.equal(f.client().challengeOpponent,'fixtureopponent');
+      assert.deepEqual(f.client().commands,friendRequest?['|/friend add fixtureopponent']:[]);
+      assert.equal(f.tty.rendered().includes('Friend request command sent'),friendRequest);
+    }finally{await f.cleanup();}
+  }
 });
 
 test('explicit saved-login selection passes approved account to its broker and still never searches on login',async()=>{

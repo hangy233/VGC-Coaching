@@ -6,6 +6,7 @@ import { promisify } from 'node:util';
 import { gzip, gunzip } from 'node:zlib';
 import { acquireMetricsBattleLock } from './catalog.mjs';
 import { listBattles, updateBattleMetadata } from './store.mjs';
+import { resolveBattlePlayers } from './parser.mjs';
 import { previewTerminalProof, validPreviewCorroboration, ownedPreviewProof, ownedParentPreviewProof, historicalOwnedParentPreviewProof } from './preview-terminal.mjs';
 
 const compress = promisify(gzip), decompress = promisify(gunzip);
@@ -54,6 +55,7 @@ async function storedGame(workspace, teamId, roomId) {
 
 function sanitizeRequest(request) {
   if (!request || typeof request !== 'object') return null;
+  if (request.side != null && !['p1', 'p2'].includes(request.side.id)) throw safeError('request player identity has an invalid side');
   const result = { teamPreview: request.teamPreview === true, wait: request.wait === true };
   if (Number.isSafeInteger(request.rqid) && request.rqid >= 0) result.rqid = request.rqid;
   if (Array.isArray(request.forceSwitch)) result.forceSwitch = request.forceSwitch.slice(0, 2).map(Boolean);
@@ -142,15 +144,20 @@ function mergeControlTrace(previous = [], incoming = []) {
   return merged;
 }
 const completeProtocol = (events, game, previewObservation) => (events.some(event => event.type === 'start') && events.filter(event => ['win', 'tie'].includes(event.type)).length === 1) || Boolean(previewTerminalProof(events, game, previewObservation));
-function verifyProtocolIdentity(events, game, previewObservation) {
+function verifyProtocolIdentity(events, game, previewObservation, priorIdentities = []) {
   if (!completeProtocol(events, game, previewObservation)) return;
   const normalized = value => String(value ?? '').toLowerCase().replace(/[^a-z0-9]/gu, '');
-  const players = {};
-  for (const event of events) if (event.type === 'player' && ['p1', 'p2'].includes(event.data?.[0]) && normalized(event.data[1])) players[event.data[0]] = normalized(event.data[1]);
-  if (!players.p1 || !players.p2 || players[game.ownSide] !== normalized(game.username)) throw safeError('completed protocol player identity does not match the registered game');
+  const {players, ownSide, ambiguous} = resolveBattlePlayers(events, game.username);
+  // Prior receive frames may contradict a rejoin, but only the retained events
+  // can establish the final proof. The opponent always needs a public name.
+  if (ambiguous || (priorIdentities.length && resolveBattlePlayers([...priorIdentities, ...events], game.username).ambiguous) ||
+      !ownSide || ownSide !== game.ownSide || ['p1','p2'].some(side => !players[side] ||
+        (normalized(game.players?.[side]) && normalized(game.players[side]) !== normalized(players[side])))) {
+    throw safeError('completed protocol player identity does not match the registered game');
+  }
   const terminal = events.find(event => ['win', 'tie'].includes(event.type));
   const winner = terminal.type === 'tie' ? null : normalized(terminal.data?.[0]);
-  if (winner !== null && !Object.values(players).includes(winner)) throw safeError('completed protocol winner is not a registered player');
+  if (winner !== null && !Object.values(players).some(name => normalized(name) === winner)) throw safeError('completed protocol winner is not a registered player');
   const result = winner === null ? 'tie' : winner === normalized(game.username) ? 'win' : 'loss';
   if (game.outcome !== 'unknown' && game.outcome !== result) throw safeError('completed protocol result differs from the registered game');
 }
@@ -216,7 +223,7 @@ export async function saveGameEvidence({ workspace, teamId, roomId, events, shee
     if (!data?.events.length) throw safeError('no observations for this game');
     const clean = data.events.map(sanitizeEvent).filter(Boolean), decisions = [], controlTrace = [];
     if (previewTerminalProof(clean, game, previewObservation) && (data.startedObserved || data.progressObserved)) throw safeError('earlier observed battle progress prevents preview-terminal completeness');
-    verifyProtocolIdentity(clean, game, previewObservation);
+    verifyProtocolIdentity(clean, game, previewObservation, data.priorIdentities);
     let turn = 0;
     for (const value of events) {
       if (canonicalRoom(value?.room ?? roomId) !== roomId) continue;
@@ -243,6 +250,7 @@ export async function saveGameEvidence({ workspace, teamId, roomId, events, shee
       if (oldHash !== game.metadata.evidence?.sha256 && oldHash !== hash) throw safeError('existing evidence hash does not match its registered identity');
       previous = JSON.parse(old);
       if (previous.roomId !== roomId || previous.teamId !== teamId || previous.kind !== document.kind) throw safeError('existing evidence belongs to another game');
+      if (resolveBattlePlayers([...previous.events, ...document.events], game.username).ambiguous) throw safeError('player identity conflicts with the prior evidence archive');
       if (previous.complete && parentPreview && JSON.stringify(previous.previewObservation) !== JSON.stringify(previewObservation)) throw safeError('completed evidence differs; retain it for review');
       if (previous.controlTrace !== undefined && (!Array.isArray(previous.controlTrace) || previous.controlTrace.length > MAX_EVENTS)) throw safeError('control trace schema verification failed');
       previous.controlTrace = (previous.controlTrace ?? []).map(value => sanitizeControlTrace(value, value.turn ?? 0)).filter(value => value && value.room === roomId);
@@ -316,6 +324,7 @@ export async function readGameEvidence({ workspace, teamId, roomId, fromTurn, to
       const source = await checkedPath(workspace, reference.evidencePath), bytes = await decompress(await readFile(source.path), { maxOutputLength: MAX_BYTES });
       if (sha256(bytes) !== reference.logSha256) throw safeError('replay evidence hash verification failed');
       const events = bytes.toString('utf8').split(/\r?\n/u).filter(line => line.startsWith('|')).map(line => { const [, type, ...data] = line.split('|'); return sanitizeEvent({ type, data }); }).filter(Boolean);
+      verifyProtocolIdentity(events, game);
       document = { events, sheets: {}, decisions: [], controlTrace:[], complete: completeProtocol(events) }; sourceKind = 'verified-replay';
     } else throw safeError('no durable game evidence is registered');
     const decisions = document.decisions.filter(value => value.turn === 0 || ((fromTurn === undefined || value.turn >= fromTurn) && (toTurn === undefined || value.turn <= toTurn)));

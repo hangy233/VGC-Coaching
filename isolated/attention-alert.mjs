@@ -39,9 +39,19 @@ export function createAttentionAlert({directory,now=Date.now}={}){
     const attention=['controller-attention','attention-required','attention-input-closed'].includes(value?.state);
     const lost=value?.state==='attention-ownership-lost';
     const resolved=['attention-resolved','review-required'].includes(value?.state);
-    if(!attention&&!lost&&!resolved)return {updated:false};
+    const checking=value?.state==='controller-attention'&&value.timeoutContinuation==='checking';
+    const waiting=value?.state==='timeout-continuation-waiting',submitted=value?.state==='timeout-continuation-submitted';
+    if(!attention&&!lost&&!resolved&&!waiting&&!submitted)return {updated:false};
+    if(waiting||submitted){
+      const parent=canonical(value.parentId);
+      if(!RUN.test(value.runId??'')||!PARENT.test(parent??'')||record.authorityRetired||
+        (record.runId&&record.runId!==value.runId)||(record.parentId&&record.parentId!==parent))return {updated:false};
+      if(waiting&&record.status==='attention-required')return {updated:false};
+      if(submitted&&(!record.active||!['timeout-recovery-checking','timeout-recovery-waiting'].includes(record.status)))return {updated:false};
+    }
     const next={...record,sequence:record.sequence+1,updatedAt:now(),
-      status:lost?'ownership-lost':resolved?'resolved':'attention-required',active:!lost&&!resolved};
+      status:lost?'ownership-lost':resolved?'resolved':submitted?'timeout-recovery-submitted':waiting?'timeout-recovery-waiting':
+        checking?'timeout-recovery-checking':'attention-required',active:!lost&&!resolved&&!submitted};
     if(attention&&!epoch(next.firstDetectedAt))next.firstDetectedAt=epoch(value.detectedAt)?value.detectedAt:next.updatedAt;
     if(RUN.test(value.runId??''))next.runId=value.runId;
     if(CODE.test(value.code??'')){next.code=value.code;next.firstCode??=value.code;}
@@ -50,6 +60,7 @@ export function createAttentionAlert({directory,now=Date.now}={}){
     const manual=containment(value.manualContainment),parent=canonical(value.parentId??manual?.command.args.room);
     if(PARENT.test(parent??''))next.parentId=parent;
     if(manual)next.manualContainment=manual;
+    if(checking||waiting||submitted)delete next.manualContainment;
     if(lost){next.authorityRetired=true;next.cleanupVerified=false;delete next.manualContainment;}
     try{persist(next);return {updated:true,preserved:true};}
     catch{return {updated:true,preserved:false,code:'ATTENTION_ALERT_WRITE_FAILED'};}

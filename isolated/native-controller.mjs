@@ -4,6 +4,7 @@ import {createHash, randomUUID} from 'node:crypto';
 import {createRequire} from 'node:module';
 import {rebudgetDecisionContext,updateStrategicMemory} from './decision-context.mjs';
 import {createObservedPlanningSheetCache, observedPlanningSheet} from '../planning/source.mjs';
+import {recoveryProtectionConflict} from '../showdown/operator-client.mjs';
 import {digest,boardDigest,requestDigest} from '../planning/identity.mjs';
 import {timingRequestKey} from '../observability/timing.mjs';
 import {verifyTeamGuidance} from './team-guidance.mjs';
@@ -116,7 +117,7 @@ function terminalState(state, parentId) {
  * client. A completed set permanently pauses it for the external review cycle. */
 export function createNativeController({operator,identity,ownTeamText,apiConfig,decisionProvider,skillVersion,skillSha256,matchupGuidance,
   callDecision,now = Date.now,commitReserveMs = 5000,maxModelMs = 40000,
-  maxContextBytes = MAX_CONTEXT_BYTES,maxRichContextBytes = Math.max(maxContextBytes,48000),codexContextMode='session',decisionMode='model-tools',fastFirst = false,singleCallResearch = false,singleCallResearchMinRemainingMs = 0,compactHostAdoption = false,manualReady = false,previewClockWaitMs = 0,researchProvider,genericHypothesisProvider,automaticTacticalEvidence = false,teamGuidance,background,onEvent = () => {},onEvidence} = {}) {
+  maxContextBytes = MAX_CONTEXT_BYTES,maxRichContextBytes = Math.max(maxContextBytes,48000),codexContextMode='session',decisionMode='model-tools',fastFirst = false,singleCallResearch = false,singleCallResearchMinRemainingMs = 0,compactHostAdoption = false,manualReady = false,previewClockWaitMs = 0,previewClockOpponent,researchProvider,genericHypothesisProvider,automaticTacticalEvidence = false,teamGuidance,background,onEvent = () => {},onEvidence} = {}) {
   check(operator && typeof operator.dispatch === 'function','An armed maintained operator is required');
   check(plain(identity) && typeof identity.sessionId === 'string' && /^[a-f0-9]{64}$/u.test(identity.teamId),'Exact approved session/team identity is required');
   const team = Teams.import(ownTeamText ?? '');
@@ -135,6 +136,8 @@ export function createNativeController({operator,identity,ownTeamText,apiConfig,
   check(Number.isInteger(maxContextBytes)&&maxContextBytes>=4000&&maxContextBytes<=MAX_CONTEXT_BYTES,'Context byte limit must be 4000-8388608');
   check(typeof manualReady==='boolean','Manual readiness requirement must be boolean');
   check(Number.isInteger(previewClockWaitMs)&&previewClockWaitMs>=0&&previewClockWaitMs<=2000,'Preview clock acquisition must be 0–2000 ms');
+  check(previewClockOpponent===undefined || typeof previewClockOpponent==='string' && /^[a-z0-9]{1,18}$/u.test(previewClockOpponent) &&
+    previewClockWaitMs>0 && previewClockWaitMs<=500 && commitReserveMs===5000,'Named practice clock acquisition requires a short notification window and the standard reserve');
   check(teamGuidance===undefined||verifyTeamGuidance(teamGuidance,{teamId:identity.teamId,skillSha256}),'Private team guidance differs from reviewed receipt');
   const sink=onEvidence;onEvidence=value=>sink({...value,provider:{kind:providerKind,model,reasoningEffort,selectionEvidence:'host-declared-request'}});
   const sheets = createObservedPlanningSheetCache(), prefix = 'iso_' + randomUUID().replaceAll('-','').slice(0,16);
@@ -143,7 +146,7 @@ export function createNativeController({operator,identity,ownTeamText,apiConfig,
   const modelRequests = new Set();
   const decisionAttempts = new Set(),recoveryAttempts = new Set(),requestBudgets = new Map(),recoveryPermit = {};
   const readinessReservations = new Set();
-  let modelToolCatalog;
+  let modelToolCatalog,initialController,timeoutAttempt;
   const id = phase => `${prefix}_${++sequence}_${phase}`;
   const emit = (name,fields = {}) => {
     if(externalProvider){name=name.replace(/^decision\.api-/u,'decision.provider-');fields={...fields,providerKind,...(Object.hasOwn(fields,'apiAttempted')?{providerAttempted:fields.apiAttempted,apiAttempted:false}:{})};}
@@ -196,6 +199,13 @@ export function createNativeController({operator,identity,ownTeamText,apiConfig,
       clock.observedAt>=action.receivedAt&&clock.observedAt<=at&&Number.isFinite(clock.deadlineAt)&&clock.deadlineAt-clock.observedAt>=90000&&
       clock.deadlineAt>at&&(clock.rqid===undefined||clock.rqid===action.rqid)&&(clock.revision===undefined||clock.revision===action.revision);
   }
+  function practiceClockLimit(action){
+    const clock=action.clock;
+    if(clock?.source!=='server-timer-observation'||!Number.isFinite(clock.observedAt)||clock.observedAt<action.receivedAt||clock.observedAt>now()||
+      (clock.rqid!==undefined&&clock.rqid!==action.rqid)||(clock.revision!==undefined&&clock.revision!==action.revision))return null;
+    const deadlines=[clock.deadlineAt,clock.bankDeadlineAt].filter(Number.isFinite);
+    return deadlines.length?Math.min(action.receivedAt+45000,Math.min(...deadlines)-5000):null;
+  }
   async function previewRead(query,deadlineAt){
     const pending=Promise.resolve().then(()=>dispatch(query));
     pendingPreviewClockRead=pending;
@@ -208,27 +218,68 @@ export function createNativeController({operator,identity,ownTeamText,apiConfig,
     const matches=(state.actions??[]).filter(row=>shortRoom(row.room)===shortRoom(original.room)&&row.rqid===original.rqid&&row.token===original.token&&row.kind==='preview'&&available(row));
     return matches.length===1?matches[0]:undefined;
   }
-  async function admitPreviewClock(state,action){
+  async function admitPreviewClock(state,action,recovering){
     if(!previewClockWaitMs||action.kind!=='preview')return {state,action};
-    // This option is meaningful only with an explicitly loaded extended policy.
-    // Until a same-request 90-second observation exists, retain the ORIGINAL
-    // unknown-clock cutoff; neither waiting nor a later model call can reset its age.
-    check(state.controlPolicy?.previewPlanningMs===60000&&state.controlPolicy.unknownClockMs===20000,'Extended preview admission requires the explicit 60s/20s policy');
-    const unknownCutoff=Math.min(cutoff(state,action),action.receivedAt+20000);
+    const practice=previewClockOpponent!==undefined;
+    const verifyPolicy=snapshot=>{
+      if(practice)check(snapshot.challengeOpponent===previewClockOpponent&&snapshot.timerPolicy?.enabled===false&&
+        snapshot.controlPolicy?.previewPlanningMs===45000&&snapshot.controlPolicy.unknownClockMs===30000&&snapshot.controlPolicy.safetyMarginMs===5000&&
+        sameInitialOwner(snapshot),'Named practice preview requires the approved opponent, timer-off policy and current owner');
+      else check(snapshot.controlPolicy?.previewPlanningMs===60000&&snapshot.controlPolicy.unknownClockMs===20000,'Extended preview admission requires the explicit 60s/20s policy');
+    };
+    verifyPolicy(state);
+    check(Number.isSafeInteger(action.receivedAt)&&action.receivedAt>=0&&action.receivedAt<=now(),'Original preview receipt time is unavailable');
+    const originalCutoff=cutoff(state,action),unknownAt=action.receivedAt+state.controlPolicy.unknownClockMs;
+    const unknownCutoff=Math.min(originalCutoff,unknownAt);
+    let shorterNativeLimit=originalCutoff<unknownAt?originalCutoff:Infinity;
     let latest=state,current=action,verified=verifiedLongPreviewClock(action),changedDuringWait=false,reconciled=false;
-    const began=now(),deadlineAt=Math.min(began+previewClockWaitMs,unknownCutoff-commitReserveMs);
-    for(let reads=0;!verified&&reads<2&&now()+100<deadlineAt&&Number.isSafeInteger(latest.revision);reads++){
-      const window=Math.min(900,Math.max(1,deadlineAt-now()-100)),startedAt=now();
-      const reply=await previewRead({id:id('preview_clock'),op:'call',name:'battle_wait',
-        args:{afterRevision:latest.revision,timeoutMs:window,format:'compact'},full:true},deadlineAt);
+    let hardLimit=practice?practiceClockLimit(action):null;
+    const observed=()=>practice?hardLimit!==null:verified;
+    function admissionReply(reply){
       check(!failed(reply),'Preview clock read was refused');
       const fresh=verify(unwrap(reply)),freshAction=previewAction(fresh,action);
-      if(!freshAction){const transition=endedRequest(fresh,action);if(transition)return{state:fresh,action,transition};}
-      if(!freshAction||freshAction.receivedAt!==action.receivedAt||freshAction.revision!==action.revision||shortRoom(freshAction.parentId)!==shortRoom(action.parentId)||fresh.controlPolicy?.halted===true||manualReady&&fresh.autoReady!==false)
+      if(practice){
+        verifyPolicy(fresh);
+        if(!Number.isSafeInteger(fresh.revision)||fresh.revision<latest.revision)
+          throw responseError('preview-clock-admission','PREVIEW_CLOCK_REQUEST_CHANGED','Preview clock snapshot revision moved backwards');
+      }
+      if(!freshAction){
+        const transition=endedRequest(fresh,action);
+        if(transition)return {state:fresh,action,transition};
+      }
+      if(!freshAction||freshAction.receivedAt!==action.receivedAt||freshAction.revision!==action.revision||
+         shortRoom(freshAction.parentId)!==shortRoom(action.parentId)||fresh.controlPolicy?.halted===true||
+         manualReady&&fresh.autoReady!==false||practice&&fresh.actions.filter(row=>['ready','turn','preview','switch','replacement'].includes(row.kind)&&available(row)).length!==1){
         throw responseError('preview-clock-admission','PREVIEW_CLOCK_REQUEST_CHANGED','Original preview changed during clock acquisition');
+      }
+      if(practice){
+        const freshCutoff=cutoff(fresh,freshAction);
+        if(freshCutoff<unknownAt)shorterNativeLimit=Math.min(shorterNativeLimit,freshCutoff);
+      }
+      return {state:fresh,action:freshAction};
+    }
+    // A recovered preview uses the clock already observed for the open request.
+    const began=now(),transportAllowance=practice?1200:0;
+    // In named practice, bound the notification window from original receipt.
+    // A compact response still needs SDK transfer and publication after the native
+    // wait returns. Leave that time inside the original model window.
+    const deadlineAt=recovering?began:Math.min((practice?action.receivedAt:began)+previewClockWaitMs,unknownCutoff-commitReserveMs-transportAllowance);
+    const readDeadline=Math.min(deadlineAt+transportAllowance,unknownCutoff-commitReserveMs);
+    for(let reads=0;!observed()&&reads<2&&now()+100<deadlineAt&&Number.isSafeInteger(latest.revision);reads++){
+      const window=Math.min(900,Math.max(1,deadlineAt-now()-(practice?0:100))),startedAt=now();
+      const reply=await previewRead({id:id('preview_clock'),op:'call',name:'battle_wait',
+        args:{afterRevision:latest.revision,timeoutMs:window,format:'compact'},full:true},readDeadline);
+      const result=admissionReply(reply);if(result.transition)return result;
+      const {state:fresh,action:freshAction}=result;
       const changed=fresh.revision!==latest.revision;
       changedDuringWait ||= changed;
       latest=fresh;current=freshAction;verified=verifiedLongPreviewClock(current);
+      if(practice){
+        hardLimit=practiceClockLimit(current);
+        // Publication can finish after the window, but a notification first
+        // observed after it cannot promote the provisional budget.
+        if(hardLimit!==null&&current.clock.observedAt>deadlineAt)hardLimit=Math.min(hardLimit,unknownCutoff);
+      }
       // Never spin on an immediate unchanged reply. Two bounded long polls are
       // enough to observe an initial timer message without inventing a clock.
       if(!changed&&now()-startedAt<100)break;
@@ -238,25 +289,31 @@ export function createNativeController({operator,identity,ownTeamText,apiConfig,
     // Replace that entire observation once, before generation begins. Never pick
     // the maximum of conflicting rows or extend a model call already in flight.
     const armed=(latest.controlPolicy?.pending??[]).some(row=>row.token===action.token&&row.rqid===action.rqid&&shortRoom(row.room)===shortRoom(action.room)&&row.clockFreshForRequest===true&&row.clockSource==='observed-server-clock');
-    if((changedDuringWait||armed||verified&&cutoff(latest,current)<=unknownCutoff)&&now()+100<deadlineAt){
-      const reply=await previewRead({id:id('preview_reconcile'),op:'turn',full:true},deadlineAt);
-      check(!failed(reply),'Preview clock reconciliation was refused');
-      const fresh=verify(unwrap(reply)),freshAction=previewAction(fresh,action);
-      if(!freshAction){const transition=endedRequest(fresh,action);if(transition)return{state:fresh,action,transition};}
-      if(!freshAction||freshAction.receivedAt!==action.receivedAt||freshAction.revision!==action.revision||shortRoom(freshAction.parentId)!==shortRoom(action.parentId)||fresh.controlPolicy?.halted===true||manualReady&&fresh.autoReady!==false)
-        throw responseError('preview-clock-admission','PREVIEW_CLOCK_REQUEST_CHANGED','Original preview changed during clock reconciliation');
+    const reconcile=practice?hardLimit!==null&&hardLimit>unknownCutoff&&cutoff(latest,current)<=unknownCutoff:
+      changedDuringWait||armed||verified&&cutoff(latest,current)<=unknownCutoff;
+    if(!recovering&&reconcile&&now()+100<(practice?readDeadline:deadlineAt)){
+      const reply=await previewRead({id:id('preview_reconcile'),op:'turn',full:true},readDeadline);
+      const result=admissionReply(reply);if(result.transition)return result;
+      const {state:fresh,action:freshAction}=result;
       latest=fresh;current=freshAction;verified=verifiedLongPreviewClock(current);reconciled=true;
+      if(practice){
+        const next=practiceClockLimit(current);
+        hardLimit=next===null?null:Math.min(hardLimit,next);
+      }
     }
     const matching=rows=>(rows??[]).filter(row=>row.token===current.token&&(row.room===undefined||shortRoom(row.room)===shortRoom(current.room))&&(row.rqid===undefined||row.rqid===current.rqid));
     const shortest=rows=>{const values=matching(rows).map(row=>row.cutoffAt).filter(Number.isFinite);return values.length?Math.min(...values):null;};
     const evidence={version:1,waitBudgetMs:previewClockWaitMs,waitedMs:now()-began,reconciled,verifiedLongClock:verified,
-      requestReceivedAt:action.receivedAt,unknownCutoffAt:unknownCutoff,snapshotObservedAt:Number.isFinite(latest.observedAt)?latest.observedAt:null,
+      ...(practice?{verifiedRequestClock:hardLimit!==null}:{}),requestReceivedAt:action.receivedAt,unknownCutoffAt:unknownCutoff,snapshotObservedAt:Number.isFinite(latest.observedAt)?latest.observedAt:null,
       timingCutoffAt:shortest(latest.timing?.requests),pendingCutoffAt:shortest(latest.controlPolicy?.pending),
       actionClockSource:['server-timer-observation','server-timer-disabled','unavailable'].includes(current.clock?.source)?current.clock.source:'unavailable',
       clockObservedAt:Number.isFinite(current.clock?.observedAt)?current.clock.observedAt:null,clockDeadlineAt:Number.isFinite(current.clock?.deadlineAt)?current.clock.deadlineAt:null};
     emit('preview.clock-admission',{teamId:identity.teamId,parentId:shortRoom(parentId),room:shortRoom(action.room),rqid:action.rqid,
       ...evidence,retry:false});
-    return {state:latest,action:current,cutoffLimit:verified?Infinity:unknownCutoff,evidence};
+    // The only ceiling a new notification can replace is the provisional
+    // unknown-clock budget. An already shorter native cutoff still governs.
+    const practiceLimit=Math.min(hardLimit??unknownCutoff,shorterNativeLimit);
+    return {state:latest,action:current,cutoffLimit:practice?practiceLimit:verified?Infinity:unknownCutoff,evidence};
   }
   function endedRequest(state,action){
     // Only an observed official result for this exact owned child can turn a
@@ -310,6 +367,7 @@ export function createNativeController({operator,identity,ownTeamText,apiConfig,
   async function initialize(){
     if(initialized)return {initialized:true,decisionMode};
     const initial=await readFull();check(!manualReady||initial.autoReady===false,'Observed manual-ready session required');
+    initialController=initial.controller;
     const reply=await dispatch({id:id('policy'),op:'decision-policy',enabled:true,commitBufferMs:commitReserveMs});check(!failed(reply)&&unwrap(reply).enabled===true,'Decision deadline policy was not adopted');
     const mode=await dispatch({id:id('model_tool_mode'),op:'model-tool-mode',enabled:true});check(!failed(mode),'Model-owned MCP mode refused');
     const catalog=await dispatch({id:id('model_tool_catalog'),op:'model-tool-catalog'});check(!failed(catalog),'Native MCP catalog unavailable');
@@ -354,6 +412,43 @@ export function createNativeController({operator,identity,ownTeamText,apiConfig,
     emit('recovery.blocked',{teamId:identity.teamId,parentId:shortRoom(parentId),reason,retry:false});
     return {status:'recovery-blocked',parentId,reason,retry:false};
   }
+  function sameInitialOwner(state) {
+    return initialController?.required===true && typeof initialController.owner==='string' && initialController.owner.length>0 &&
+      Number.isSafeInteger(initialController.generation) && initialController.generation>=1 && state.controller?.required===true &&
+      state.controller.owner===initialController.owner && state.controller.generation===initialController.generation;
+  }
+  function activeRecoveryProtection(state) {
+    const policy=state.controlPolicy;
+    return policy?.enabled===true && policy.disposed!==true && policy.observationFault!==true && Array.isArray(policy.pending);
+  }
+  function eligibleTimeout(attempt) {
+    return attempt && attempt===timeoutAttempt && !busy && paused?.status==='decision-unavailable' &&
+      paused.providerFailureCode==='deadline_exceeded' && paused.diagnosticPreserved===true &&
+      !aborted(attempt.signal) && !consumed.has(attempt.origin.token) && attempt.origin.token===lastOrigin?.token &&
+      attempt.origin.parentId===parentId && (attempt.providerFailedAt>=attempt.deadlineAt ||
+        attempt.guardExpired && (attempt.providerFailedAt===undefined || attempt.providerSawAbort));
+  }
+  function timeoutContinuation() {
+    if(!eligibleTimeout(timeoutAttempt)||!timeoutAttempt.cleanFailure)return null;
+    return {parentId,origin:{...timeoutAttempt.origin},owner:initialController.owner,generation:initialController.generation};
+  }
+  async function settledTimeoutContinuation({signal}={}) {
+    const attempt=timeoutAttempt;
+    if(!eligibleTimeout(attempt)||aborted(signal))return null;
+    if(!attempt.cleanFailure){
+      // The local deadline can beat CLI shutdown and its evidence write. Wait
+      // only for that original operation; an unresolved cleanup grants no proof.
+      let timer,onAbort;
+      try {
+        await Promise.race([attempt.settlement,new Promise(resolve=>{
+          timer=setTimeout(resolve,1000);
+          onAbort=resolve;
+          signal?.addEventListener('abort',onAbort,{once:true});
+        })]);
+      } finally {clearTimeout(timer);if(onAbort)signal?.removeEventListener('abort',onAbort);}
+    }
+    return aborted(signal)?null:timeoutContinuation();
+  }
   function recoveryAdmission(state,expectedRequest,recovery) {
     // Only recoverCurrent's private permit can admit an untouched tactical
     // request on this retained parent while future searches remain halted.
@@ -366,21 +461,33 @@ export function createNativeController({operator,identity,ownTeamText,apiConfig,
     const actions=(state.actions??[]).filter(action=>['ready','turn','preview','switch','replacement'].includes(action.kind));
     if(actions.length!==1)return actions.length?'multiple-current-requests':'no-current-request';
     const action=actions[0];
-    if(!['turn','switch','replacement'].includes(action.kind))return 'recovery-requires-tactical-request';
+    if(!['preview','turn','switch','replacement'].includes(action.kind))return 'recovery-requires-tactical-request';
     if(action.room!==expectedRequest.room||action.rqid!==expectedRequest.rqid||action.token!==expectedRequest.token)return 'expected-request-not-current';
+    if(recovery.afterTimeout){
+      if(!sameInitialOwner(state)||!activeRecoveryProtection(state))return 'timeout-continuation-ownership-or-policy-changed';
+      const previous=recovery.afterTimeout.origin;
+      if(action.token===previous.token||shortRoom(action.room)===shortRoom(previous.room)&&action.rqid<=previous.rqid)return 'new-request-after-timeout-required';
+    }
     const children=(state.rooms??[]).filter(room=>room.id===action.room);
     const observedParent=action.parentId??children[0]?.parentId;
     if(children.length!==1||children[0].ended!==false||children[0].teamId&&children[0].teamId!==identity.teamId||
       shortRoom(observedParent)!==shortRoom(parentId)||shortRoom(children[0].parentId)!==shortRoom(parentId))return 'request-not-owned-by-current-parent';
-    const safety=[action,...(state.controlPolicy?.pending??[]),...(state.pending??[]),...(state.timing?.requests??[])].filter(row=>row.token===action.token);
-    if(safety.some(row=>row.attempted===true||['sent','uncertain','accepted','reserved','submitting','execution-observed'].includes(row.submissionStatus)||
-      ['submitting','sent-awaiting-server','send-uncertain','forfeit-attempted','forfeit-send-returned','forfeit-uncertain'].includes(row.state)||
-      row.reservation===true||typeof row.reservation==='string'&&!['none','not-sent'].includes(row.reservation)))return 'existing-submission-reservation';
-    if(safety.some(row=>row.hasFallback===true||row.staged!=null&&row.staged!==false||row.fallbackSource!=null||row.state==='fallback-staged'))return 'existing-staged-fallback';
+    const protectedReason=recoveryProtectionConflict(state,action);
+    if(protectedReason)return protectedReason;
     if(!available(action))return 'current-request-not-actionable';
     if(consumed.has(action.token))return 'submission-already-reserved';
     if(decisionAttempts.has(action.token))return 'request-already-attempted';
     let cutoffAt;try{cutoffAt=cutoff(state,action);}catch{return 'current-request-cutoff-unavailable';}
+    if(action.kind==='preview'){
+      if(initialController?.required!==true||!initialController.owner||!Number.isSafeInteger(initialController.generation)||
+        state.controller?.required!==true||state.controller.owner!==initialController.owner||state.controller.generation!==initialController.generation)return 'preview-controller-ownership-changed';
+      if(!manualReady||state.autoReady!==false||action.legalActions?.teamPreview!==true||
+        shortRoom(action.room)===shortRoom(lastOrigin?.room)||shortRoom(action.room)===shortRoom(memory.gameId))return 'untouched-new-child-preview-required';
+    }
+    if(action.kind==='preview'||recovery.afterTimeout){
+      if(!Number.isSafeInteger(action.receivedAt)||action.receivedAt<0||action.receivedAt>now())return action.kind==='preview'?'original-preview-clock-unavailable':'original-request-clock-unavailable';
+      recovery.originalBudget={cutoffAt,modelDeadlineAt:Math.min(cutoffAt-commitReserveMs,action.receivedAt+maxModelMs)};
+    }
     if(now()>=cutoffAt-commitReserveMs)return 'current-request-deadline-unavailable';
     if(recovery.originalBudget&&now()>=Math.min(recovery.originalBudget.modelDeadlineAt,recovery.originalBudget.cutoffAt-commitReserveMs))return 'original-model-deadline-unavailable';
     return null;
@@ -450,7 +557,7 @@ export function createNativeController({operator,identity,ownTeamText,apiConfig,
       decisionAttempts.add(action.token);
       failureStage='diagnostic-source';captureSource(state,action);
       failureStage='preview-clock-admission';
-      const admission=await admitPreviewClock(state,action);state=admission.state;action=admission.action;
+      const admission=await admitPreviewClock(state,action,recovering);state=admission.state;action=admission.action;
       if(admission.transition)return admission.transition;
       failureStage='diagnostic-source';captureSource(state,action);
       failureStage='request-deadline';
@@ -475,12 +582,44 @@ export function createNativeController({operator,identity,ownTeamText,apiConfig,
         context.promptMetadata.controllerBudget=controllerBudget;
         failureStage='model-tool-cycle';
         let completedResponse;
-        const result=await deadlineBound(modelSignal=>runModelToolCycle({context,state,action,parentId,identity,operator,catalog:modelToolCatalog,
-          callDecision:async request=>{const response=await callDecision(request);completedResponse=response;return response;},providerArguments,providerKind,now,
-          deadlineAt:modelDeadlineAt,signal:modelSignal,id,emit,onEvidence,onModelAttempt:()=>{apiAttempted=true;},reserve:token=>consumed.add(token),
-          observeDecision:decision=>{backgroundHook('setDecisionContext',{context,state,decision});memory=updateStrategicMemory(memory,decision,{teamId:identity.teamId,parentId,gameId:action.room,
-            observedOrderConstraints:context.sourcePayload.observedOrderConstraints??[],events:current.board.recentEvents?.lines??[]});}}),
-          {deadlineAt:modelDeadlineAt,now,signal,captureAbortTelemetry:true});
+        const origin={parentId,room:action.room,rqid:action.rqid,token:action.token};
+        const protectedOwner=manualReady&&state.autoReady===false&&sameInitialOwner(state)&&activeRecoveryProtection(state);
+        const attempt=protectedOwner&&!recoveryProtectionConflict(state,action)?{origin,deadlineAt:modelDeadlineAt,signal}:null;
+        timeoutAttempt=attempt;
+        const result=await deadlineBound(modelSignal=>{
+          const cycle=runModelToolCycle({context,state,action,parentId,identity,operator,catalog:modelToolCatalog,
+            requireUnstagedPreview:recovering&&action.kind==='preview',
+            ...(recovery?.afterTimeout?{requireUntouchedOwner:{owner:initialController.owner,generation:initialController.generation}}:{}),
+            callDecision:async request=>{
+              try{completedResponse=await callDecision(request);return completedResponse;}
+              catch(error){
+                // The maintained session transport drains its tool calls before
+                // reporting a clean deadline or abort. An uncertain shutdown
+                // has a different error and cannot establish a no-send timeout.
+                if(attempt){
+                  attempt.providerFailedAt=now();
+                  attempt.providerSawAbort=modelSignal.aborted;
+                  const deadlineError=error?.code==='deadline_exceeded'||error?.code==='aborted'&&modelSignal.aborted;
+                  const finalObserved=error?.telemetry?.sessionTurnCompleted===true||Number.isFinite(error?.telemetry?.finalReceivedAt);
+                  attempt.providerTimedOut=deadlineError&&!aborted(signal)&&!finalObserved;
+                }
+                throw error;
+              }
+            },providerArguments,providerKind,now,
+            deadlineAt:modelDeadlineAt,signal:modelSignal,id,emit,onEvidence,onModelAttempt:()=>{apiAttempted=true;},reserve:token=>consumed.add(token),
+            observeDecision:decision=>{backgroundHook('setDecisionContext',{context,state,decision});memory=updateStrategicMemory(memory,decision,{teamId:identity.teamId,parentId,gameId:action.room,
+              observedOrderConstraints:context.sourcePayload.observedOrderConstraints??[],events:current.board.recentEvents?.lines??[]});}});
+          if(attempt)attempt.settlement=cycle.then(out=>{
+            // A callback can finish with an unresolved underlying native wait.
+            // Its bounded cancellation error is evidence of uncertainty; never
+            // transfer it into a fresh request's research or send allowance.
+            const audit=context.promptMetadata.modelToolAudit;
+            const researchSettled=Array.isArray(audit)&&audit.every(row=>row.status==='returned'||
+              row.status==='invalid-arguments'&&row.backendCalled===false);
+            attempt.cleanFailure=attempt.providerTimedOut===true&&out.status==='decision-unavailable'&&out.diagnosticPreserved===true&&!completedResponse&&researchSettled;
+          },()=>{});
+          return cycle;
+        },{deadlineAt:modelDeadlineAt,now,signal,captureAbortTelemetry:true});
         const refusal=result.modelChoiceSourceRefusal;
         if(result.status==='reconciliation-required'&&completedResponse&&refusal?.version===1&&refusal.stage==='fresh-source-validation'&&refusal.knownNotSent===true&&refusal.nativeMutationAttempted===false&&
           refusal.requestKeySha256===digest({room:action.room,rqid:action.rqid,token:action.token})&&now()<modelDeadlineAt&&!aborted(signal)){
@@ -506,6 +645,7 @@ export function createNativeController({operator,identity,ownTeamText,apiConfig,
       if(decisionMode==='model-tools'&&failureStage==='model-tool-cycle'&&apiAttempted&&externalProvider&&
         ['deadline_exceeded','aborted'].includes(error?.code)){
         const providerFailureCode=error.code,detectedAt=now(),code=providerFailureCode==='aborted'?'MODEL_PROVIDER_ABORTED':'MODEL_PROVIDER_DEADLINE_EXCEEDED';
+        if(timeoutAttempt&&error[DEADLINE_GUARD]&&providerFailureCode==='deadline_exceeded'&&timeoutAttempt.origin.token===lastOrigin?.token)timeoutAttempt.guardExpired=true;
         // The outer clock can win while the already-aborted provider drains.
         // That is an unavailable model decision, not source preparation failure.
         emit('decision.provider-failed',{...failureBinding,decisionPhase:'first',providerKind,providerAttempted:true,apiAttempted:false,
@@ -556,7 +696,7 @@ export function createNativeController({operator,identity,ownTeamText,apiConfig,
    * A successful submission releases attention so the caller may explicitly
    * resume runSet. Refusals and uncertain outcomes preserve the existing latch;
    * this method never starts runSet, acknowledges readiness, searches or resets memory. */
-  async function recoverCurrent({expectedRequest,signal}={}){
+  async function recoverCurrent({expectedRequest,signal,afterTimeout=false}={}){
     if(!initialized)return recoveryBlocked('controller-not-initialized');
     if(busy)return recoveryBlocked('controller-busy');
     if(!parentId)return recoveryBlocked('owned-parent-uninitialized');
@@ -565,24 +705,48 @@ export function createNativeController({operator,identity,ownTeamText,apiConfig,
     if(aborted(signal))return recoveryBlocked('recovery-aborted');
     if(!exactFields(expectedRequest,['room','rqid','token'])||Object.keys(expectedRequest).length!==3||
       typeof expectedRequest.room!=='string'||expectedRequest.room.length>200||!Number.isInteger(expectedRequest.rqid)||expectedRequest.rqid<0||!/^[a-f0-9]{64}$/u.test(expectedRequest.token??''))return recoveryBlocked('exact-expected-request-required');
+    const proof=afterTimeout?timeoutContinuation():null;
+    if(afterTimeout&&!proof)return recoveryBlocked('settled-unsent-model-timeout-required');
     if(recoveryAttempts.has(expectedRequest.token))return recoveryBlocked('recovery-already-attempted');
     recoveryAttempts.add(expectedRequest.token);
-    const recovery={permit:recoveryPermit,expectedRequest:structuredClone(expectedRequest),startedAt:now()};
+    const recovery={permit:recoveryPermit,expectedRequest:structuredClone(expectedRequest),startedAt:now(),afterTimeout:proof};
     emit('recovery.started',{teamId:identity.teamId,parentId:shortRoom(parentId),room:shortRoom(expectedRequest.room),rqid:expectedRequest.rqid,retry:false});
     const result=await decideNext({signal,recovery});
     if(result.status!=='recovery-blocked')emit(result.status==='submitted'?'recovery.submitted':'recovery.attention',{teamId:identity.teamId,parentId:shortRoom(parentId),status:result.status,...(result.reason?{reason:result.reason}:{}),retry:false});
     return result;
   }
-  async function runSet({signal,maxRequests = 1000} = {}) {
+  async function runSet({signal,maxRequests = 1000,continueAfterModelTimeout = false} = {}) {
     check(Number.isInteger(maxRequests) && maxRequests >= 1 && maxRequests <= 10000,'Set request limit must be 1–10000');
+    check(typeof continueAfterModelTimeout==='boolean','Timeout continuation must be boolean');
+    let awaitingNext, nextRecovery;
     for (let count = 0; count < maxRequests; count++) {
-      const result = await decideNext({signal});
-      if (!['submitted','waiting'].includes(result.status)) return result;
+      if (!awaitingNext) {
+        const result = nextRecovery
+          ? await recoverCurrent({expectedRequest:nextRecovery,afterTimeout:true,signal})
+          : await decideNext({signal});
+        if (nextRecovery && result.status==='submitted') {
+          emit('recovery.timeout-continuation-submitted',{teamId:identity.teamId,parentId:shortRoom(parentId),
+            room:shortRoom(nextRecovery.room),rqid:nextRecovery.rqid,retry:false});
+        }
+        nextRecovery = undefined;
+        if (!['submitted','waiting'].includes(result.status)) {
+          if (!continueAfterModelTimeout || result.status !== 'decision-unavailable') return result;
+          awaitingNext = await settledTimeoutContinuation({signal});
+          if (!awaitingNext) return result;
+          emit('recovery.waiting-for-next-request',{teamId:identity.teamId,parentId:shortRoom(parentId),
+            room:shortRoom(awaitingNext.origin.room),rqid:awaitingNext.origin.rqid,retry:false});
+        }
+      }
       if (aborted(signal)) return paused={status:'aborted',parentId,retry:false};
       const began = now();
-      const reply = await dispatch({id:id('wait'),op:'wait-next',...(parentId ? {parentId} : {}),...(lastOrigin ? {origin:lastOrigin} : {})});
+      const origin = awaitingNext?.origin ?? lastOrigin;
+      const reply = await dispatch({id:id('wait'),op:'wait-next',...(parentId ? {parentId} : {}),
+        ...(origin ? {origin} : {}),...(awaitingNext ? {full:true} : {})});
       if (failed(reply)) return paused={status:'reconciliation-required',parentId,retry:false};
       const waited = unwrap(reply), state = unwrap(waited?.state);
+      if (awaitingNext && (!state || state.sessionId!==identity.sessionId || state.connected!==true ||
+        state.authenticated!==true || state.stopped || !sameInitialOwner(state) ||
+        [state.teamId,state.teamSha256].some(hash=>hash!==undefined && hash!==identity.teamId))) return structuredClone(paused);
       const end = state && terminalState(state,parentId);
       if (end) { paused = end; return end; }
       if (waited?.reason === 'official-parent-ended-and-idle') {
@@ -591,9 +755,19 @@ export function createNativeController({operator,identity,ownTeamText,apiConfig,
           !Array.isArray(state.actions) || state.actions.length !== 0) return paused={status:'reconciliation-required',parentId,reason:'post-result-source-unverified',retry:false};
         return paused={status:'post-result-pending',parentId,officialIdle:false,result:structuredClone(parent.result),retry:false};
       }
-      if (waited?.reason !== 'fresh-action' && now() - began < 100) return paused={status:'waiting',parentId,reason:'bounded-wait-ended'};
+      if (awaitingNext) {
+        if (waited?.reason==='bounded-wait-ended' && now()-began>=100) continue;
+        const actions=state.actions, action=Array.isArray(actions)&&actions.length===1?actions[0]:undefined;
+        if (waited?.reason!=='fresh-action' || !action || !['turn','switch','replacement','preview'].includes(action.kind) ||
+          !available(action) || action.token===origin.token ||
+          (shortRoom(action.room)===shortRoom(origin.room) && action.rqid<=origin.rqid) || !timeoutContinuation()) return structuredClone(paused);
+        // The event wakes this same loop. recoverCurrent independently reads the
+        // live source, checks ownership and protection, and uses the original clock.
+        nextRecovery={room:action.room,rqid:action.rqid,token:action.token};
+        awaitingNext=undefined;
+      } else if (waited?.reason !== 'fresh-action' && now() - began < 100) return paused={status:'waiting',parentId,reason:'bounded-wait-ended'};
     }
     return paused={status:'request-limit',parentId,retry:false};
   }
-  return {initialize,decideNext,recoverCurrent,runSet,pendingRead:()=>pendingPreviewClockRead??null,status:() => ({initialized,busy,parentId,paused:paused?.status ?? null,consumedRequests:consumed.size,readinessReservations:readinessReservations.size,decisionMode,codexContextMode,maxContextBytes,fastFirst:false,singleCallResearch:false,manualReady})};
+  return {initialize,decideNext,recoverCurrent,timeoutContinuation,runSet,pendingRead:()=>pendingPreviewClockRead??null,status:() => ({initialized,busy,parentId,paused:paused?.status ?? null,consumedRequests:consumed.size,readinessReservations:readinessReservations.size,decisionMode,codexContextMode,maxContextBytes,fastFirst:false,singleCallResearch:false,manualReady})};
 }

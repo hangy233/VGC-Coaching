@@ -2,6 +2,7 @@
 // this module does not choose moves, calculate battle outcomes, or extend scope.
 import {timingEvent, withTimingSpan} from '../observability/timing.mjs';
 import {validateTurnPlan,validatePreviewPlan} from './turn-plan.mjs';
+import {FORMAT} from './client.mjs';
 const stateOf = value => value?.result ?? value;
 const isReplyError = value => value?.ok === false || value?.isError === true;
 const actionable = action => action.actionable !== false && !['sent','uncertain'].includes(action.submissionStatus);
@@ -236,13 +237,26 @@ export async function startNext({q,call,observe=async()=>{},now=Date.now,budgetM
   const began=now(),deadlineAt=began+budget(budgetMs);
   if (q.postSendWaitMs!==undefined && (!Number.isInteger(q.postSendWaitMs)||q.postSendWaitMs<budgetMs||q.postSendWaitMs>55000)) throw new TypeError('postSendWaitMs must be between the original command budget and 55000 ms');
   if (q.confirmed !== true || typeof q.id !== 'string' || !/^[A-Za-z0-9_-]{1,70}$/.test(q.id)) throw new TypeError('Explicit authored search confirmation and command ID required');
+  if (q.acceptIncomingChallenge !== undefined && (q.acceptIncomingChallenge !== true || !q.challengeOpponent)) throw new TypeError('Incoming challenge start requires a named opponent and explicit true');
+  if (q.challengeOpponent !== undefined && (typeof q.challengeOpponent !== 'string' || !/^[a-z0-9]{1,18}$/.test(q.challengeOpponent))) throw new TypeError('Expected a canonical Showdown challenge opponent ID');
   const before=await boundedCall(call,'battle_status',{},remaining(deadlineAt,now));
   if (isReplyError(before)) return {started:before,next:{reason:'read-rejected',state:before.recovery?.state ?? null}};
   await observe(before);
+  if ((stateOf(before).challengeOpponent ?? null) !== (q.challengeOpponent ?? null)) throw new Error('Session challenge opponent differs from the requested opponent');
+  if ((stateOf(before).acceptIncomingChallenge ?? false) !== (q.acceptIncomingChallenge ?? false)) throw new Error('Session challenge direction differs from the requested direction');
+  if (q.acceptIncomingChallenge) {
+    const {incomingChallenge, username} = stateOf(before);
+    const account = username?.toLowerCase().replace(/[^a-z0-9]/g,'');
+    if (!account || incomingChallenge?.account !== account || incomingChallenge.opponent !== q.challengeOpponent || incomingChallenge.format !== FORMAT) {
+      throw new Error('No matching current incoming challenge on the authenticated account');
+    }
+  }
   const priorParentIds=(stateOf(before).rooms || []).filter(r => r.id?.startsWith('game-bestof3-')).map(r => r.id);
   if (now() >= deadlineAt) return recovery({reply:{error:'Transport budget ended before search dispatch'},localNotSent:true,call,observe,now,deadlineAt});
   let started;
-  try {started=await boundedCall(call,'battle_start',{confirmed:true,commandId:q.id},remaining(deadlineAt,now,5000));}
+  const startArgs = {confirmed:true, commandId:q.id, ...(q.challengeOpponent ? {challengeOpponent:q.challengeOpponent} : {}),
+    ...(q.acceptIncomingChallenge ? {acceptIncomingChallenge:true} : {})};
+  try {started=await boundedCall(call,'battle_start',startArgs,remaining(deadlineAt,now,5000));}
   catch {return recovery({uncertain:true,call,observe,now,deadlineAt});}
   if (isReplyError(started)) return {started,next:{reason:'search-rejected',state:started.recovery?.state ?? null}};
   // Only a successful owned search may enter the longer read-only window.

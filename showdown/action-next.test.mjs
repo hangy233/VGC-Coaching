@@ -491,6 +491,34 @@ test('search send uncertainty does not authorize a retry',async()=>{
   assert.deepEqual(calls,['battle_status','battle_start','battle_turn_status']);assert.equal(result.recovery.retry,false);
 });
 
+test('start-next forwards an incoming challenge only on the named session with the same direction',async()=>{
+  const named={challengeOpponent:'fixturefoe'}, incoming={...named,acceptIncomingChallenge:true};
+  const offer={opponent:'fixturefoe',account:'fixtureuser',format:'gen9championsvgc2026regmcbo3'};
+  const offered={...incoming,username:'Fixture User',incomingChallenge:offer};
+  for(const [requested,session,allowed] of [
+    [incoming,offered,true], [incoming,named,false], [named,incoming,false], [incoming,{},false], [incoming,incoming,false],
+    [incoming,{...offered,incomingChallenge:{...offer,format:'gen9ou'}},false],
+    [incoming,{...offered,incomingChallenge:{...offer,opponent:'anotheruser'}},false],
+    [incoming,{...offered,incomingChallenge:{...offer,account:'anotheruser'}},false],
+    [{},incoming,false], [{acceptIncomingChallenge:true},{},false],
+  ]){
+    const starts=[];
+    const result=startNext({q:{id:'training-start',confirmed:true,...requested},call:async(name,args)=>{
+      if(name==='battle_status')return {rooms:[],...session};
+      assert.equal(name,'battle_start');
+      starts.push(args);
+      return {ok:false,error:'synthetic known rejection'};
+    }});
+    if(allowed){
+      await result;
+      assert.deepEqual(starts,[{confirmed:true,commandId:'training-start',...incoming}]);
+    }else{
+      await assert.rejects(result,/challenge|opponent/);
+      assert.equal(starts.length,0);
+    }
+  }
+});
+
 test('invalid authored command fails before contacting the server',async()=>{
   await assert.rejects(playNext({q:{...choice,id:'contains:invalid'},observed:board(action()),call:async()=>{throw Error('No call');}}),/command ID/);
 });

@@ -211,6 +211,52 @@ test('model final choice uses exactly authored pair with native legality and no 
   const before=f.calls.length;assert.match((await f.dispatch({op:'model-play',...f.source,actions:pair})).error,/reservation/u);assert.match((await f.dispatch({op:'model-tool',...f.source,name:'get_move',args:{name:'Tackle'}})).error,/reservation/u);assert.equal(f.calls.length,before);
 });
 
+test('a later verified native clock tightens an already delivered choice without changing its actions',async()=>{
+  const f=fixture();await f.setup();
+  const pending=f.current.controlPolicy.pending[0];
+  Object.assign(pending,{cutoffAt:45000,clockFreshForRequest:true,observedClockSource:'server-timer-observation',clockObservedAt:950});
+  await f.dispatch({op:'turn'});f.setTime(11000);
+  Object.assign(pending,{cutoffAt:44991,clockObservedAt:10950});
+  const lookup=await f.dispatch({op:'model-tool',...f.source,name:'get_move',args:{name:'Tackle'}});
+  assert.equal(lookup.error,undefined,JSON.stringify(lookup));assert.equal(lookup.result.receipt.deadlineAt,39991);
+  const final=await f.dispatch({op:'model-play',...f.source,kind:'turn',actions:pair});
+  assert.equal(final.error,undefined,JSON.stringify(final));assert.equal(final.result.modelOwnedChoice.deadlineAt,39991);
+  assert.deepEqual(f.calls.filter(c=>['battle_stage_fallback','battle_choose'].includes(c.name)).map(c=>c.args.actions),[pair,pair]);
+});
+
+test('a zero-tool final accepts only a timely timer refresh bound to the delivered source and native budget',async()=>{
+  for(const variant of ['normal','no-delivery','unverified','old-timestamp','extended','expired','changed-board','changed-owner','different-request']){
+    const f=fixture();await f.setup();const pending=f.current.controlPolicy.pending[0];
+    Object.assign(pending,{cutoffAt:45000,clockFreshForRequest:true,observedClockSource:'server-timer-observation',clockObservedAt:950});
+    if(variant!=='no-delivery')await f.dispatch({op:'turn'});
+    f.setTime(variant==='expired'?39991:11000);
+    Object.assign(pending,{cutoffAt:44991,clockObservedAt:variant==='old-timestamp'?950:10950,clockFreshForRequest:variant!=='unverified'});
+    if(variant==='changed-board')f.current.boards[0].turn++;
+    if(variant==='changed-owner')f.current.controller.generation++;
+    if(variant==='different-request')f.current.actions[0].rqid++;
+    const out=await f.dispatch({op:'model-play',...f.source,deadlineAt:variant==='extended'?40001:40000,actions:pair});
+    if(variant==='normal'){assert.equal(out.error,undefined,JSON.stringify(out));assert.equal(out.result.modelOwnedChoice.deadlineAt,39991);}
+    else {assert.equal(typeof out.error,'string',variant);assert(!f.calls.some(c=>['battle_stage_fallback','battle_choose'].includes(c.name)),variant);}
+  }
+});
+
+test('a refresh that expires after staging leaves the native choice unsent at the shortened deadline',async()=>{
+  const f=fixture({mutationHook:({name})=>{
+    assert.equal(name,'battle_stage_fallback');
+    f.setTime(39992);
+    return raw({pending:[{token:TOKEN,hasFallback:true,fallbackSource:'fallback',attempted:false}]});
+  }});
+  await f.setup();
+  const pending=f.current.controlPolicy.pending[0];
+  Object.assign(pending,{cutoffAt:45000,clockFreshForRequest:true,observedClockSource:'server-timer-observation',clockObservedAt:950});
+  await f.dispatch({op:'turn'});f.setTime(39985);
+  Object.assign(pending,{cutoffAt:44991,clockObservedAt:10950});
+  await f.dispatch({op:'model-play',...f.source,kind:'turn',actions:pair});
+  assert.equal(f.calls.filter(c=>c.name==='battle_stage_fallback').length,1);
+  assert.equal(f.calls.filter(c=>c.name==='battle_choose').length,0);
+  assert(f.calls.find(c=>c.name==='battle_stage_fallback').options.timeout<=6);
+});
+
 test('illegal model choice refuses before stage or reservation and corrected legal pair remains authorable',async()=>{
   const f=fixture();await f.setup();const bad=await f.dispatch({op:'model-play',...f.source,actions:[{type:'move',slot:9,target:1},pair[1]]});assert.match(bad.error,/unavailable/u);
   assert.equal(f.calls.some(call=>['battle_stage_fallback','battle_choose'].includes(call.name)),false);assert.equal((await f.dispatch({op:'model-play',...f.source,actions:pair})).error,undefined);

@@ -337,7 +337,7 @@ export async function qualifyModelTools({provider,requests,nativeClient,connect=
   const continuity=rows.length===prepared.length&&first?.kind==='preview'&&second?.kind==='turn'&&first.gameId===second.gameId&&
     first.telemetry?.sessionTurnIndex===1&&second.telemetry?.sessionTurnIndex===2&&firstThread===second.telemetry.sessionThreadSha256&&
     first.telemetry.sessionContextMetadata?.staticSent?.includes('matchupSkill')&&second.telemetry.sessionContextMetadata?.staticRefs?.includes('matchupSkill')&&
-    last.gameId!==first.gameId&&last.telemetry.sessionTurnIndex===1&&last.telemetry.sessionThreadSha256!==firstThread&&
+    last.gameId!==first.gameId&&last.telemetry?.sessionTurnIndex===1&&last.telemetry.sessionThreadSha256!==firstThread&&
     last.telemetry.sessionContextMetadata?.staticSent?.includes('matchupSkill')&&!last.telemetry.sessionContextMetadata?.staticRefs?.includes('matchupSkill');
   const mcp=nativeJournal.some(entry=>NUMERIC.has(entry.name)&&entry.outcome==='completed'&&nativeRecords.has(entry)&&entry.timely);
   const paired=nativeJournal.some(entry=>entry.pairedSimulation&&entry.outcome==='completed'&&nativeRecords.has(entry)&&entry.timely);

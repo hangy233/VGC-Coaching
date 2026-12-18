@@ -6,6 +6,7 @@ import {fileURLToPath} from 'node:url';
 import {createInterface} from 'node:readline';
 import {createCodexCliDecisionProvider} from './codex-cli-provider.mjs';
 import {hasModelToolQualificationReceipt} from './model-tool-qualification.mjs';
+import {checkFirstPreviewTiming} from './first-preview-timing.mjs';
 import {qualifyPonderRuntime,verifyPonderQualificationReceipt,ponderQualificationSourcePins} from './ponder-qualification.mjs';
 import {assessOfflineBudget,sha} from './qualification-budget.mjs';
 import {ISOLATED_POLICY_SOURCE,verifyIsolatedPolicySource} from './decision-context.mjs';
@@ -26,8 +27,8 @@ export function parseLaunchArgs(argv=[]){
   for(let i=0;i<argv.length;i++){
     const flag=argv[i];
     if(['--run','--qualify-only'].includes(flag)){need(!options.mode,'LAUNCH_ARGUMENTS','Select exactly one launch mode.');options.mode=flag.slice(2);}
-    else if(['--model-tool-qualification','--session','--scope','--output','--codex-executable'].includes(flag)){
-      const key=({'--model-tool-qualification':'requestFile','--codex-executable':'executable'})[flag]??flag.slice(2),value=argv[++i];
+    else if(['--model-tool-qualification','--first-preview-timing','--session','--scope','--output','--codex-executable'].includes(flag)){
+      const key=({'--model-tool-qualification':'requestFile','--first-preview-timing':'firstPreviewTiming','--codex-executable':'executable'})[flag]??flag.slice(2),value=argv[++i];
       need(!options[key]&&typeof value==='string'&&value&&!value.startsWith('--'),'LAUNCH_ARGUMENTS','A unique named path is required.');options[key]=value;
     }else fail('LAUNCH_ARGUMENTS','Unsupported launch argument.');
   }
@@ -74,7 +75,7 @@ export function waitManagerGate(expected,{input=process.stdin,output=process.std
   });
 }
 
-export async function launchWorkflow(options,{workspace=ROOT,providerFactory=createCodexCliDecisionProvider,qualifyShadow=qualifyPonderRuntime,
+export async function launchWorkflow(options,{workspace=ROOT,providerFactory=createCodexCliDecisionProvider,qualifyShadow=qualifyPonderRuntime,checkPreview=checkFirstPreviewTiming,
   verifyMain=hasModelToolQualificationReceipt,verifyShadow=verifyPonderQualificationReceipt,sourcePins=ponderQualificationSourcePins,
   run=runRunner,readConfiguration=readRunnerConfiguration,operatorFactory=createOperator,gate=waitManagerGate,input=process.stdin,write=value=>process.stdout.write(JSON.stringify(value)+'\n')}={}){
   if(options.mode==='run')need(input.isTTY===true&&!input.destroyed&&!input.readableEnded,'LAUNCH_INPUT','Live mode requires open interactive input before any provider setup.');
@@ -89,6 +90,14 @@ export async function launchWorkflow(options,{workspace=ROOT,providerFactory=cre
   let live=false;
   try{
     const pins=await sourcePins();await output.save('source-pins.json',pins);
+    let firstPreviewTiming={status:'not-tested'};
+    if(options.firstPreviewTiming){
+      const preview=await checkPreview({workspace,file:options.firstPreviewTiming,provider});
+      await output.save('first-preview-timing.json',preview);
+      firstPreviewTiming={status:preview.passed?'passed-once':'failed',windowMs:preview.windowMs,room:preview.room};
+      write({state:'first-preview-timing',...firstPreviewTiming});
+      need(preview.passed===true,'LAUNCH_FIRST_PREVIEW_TIMING','The selected archived preview did not produce a verified local legal choice within its original window.');
+    }
     const guardSha256=sha(await readFile(new URL('./qualification-budget.mjs',import.meta.url),'utf8'));
     const main=await provider.qualifyCodex({decisionMode:'model-tools',workspace,requests:document.requests,onEvent:event=>write({state:'qualification-progress',caseId:event.caseId,type:event.type??event.name})});
     await output.save('main-qualification.json',main);
@@ -99,17 +108,18 @@ export async function launchWorkflow(options,{workspace=ROOT,providerFactory=cre
     const shadowBudget=assessOfflineBudget({kind:'shadow',result:shadow,requests:document.requests,guardSha256});await output.save('shadow-budget.json',shadowBudget);
     need(shadow.qualified===true&&shadow.teamId===document.teamId&&shadow.frozenRangeWorkflowQualified===true&&await verifyShadow(provider,shadow)&&shadowBudget.conformant,'LAUNCH_SHADOW_QUALIFICATION','Actual same-provider frozen/preemption proof and original 3/1 journal conformance are required.');
     need(sha(pins)===sha(await sourcePins()),'LAUNCH_SOURCE_CHANGED','Loaded source changed after qualification.');
-    write({state:'qualified',sourceSha256:pins.sha256,profile:PROFILE,liveAdmissionGranted:false});
-    if(options.mode==='qualify-only')return {state:'qualified-offline',sourceSha256:pins.sha256,battlesStarted:0};
+    write({state:'qualified',sourceSha256:pins.sha256,profile:PROFILE,firstPreviewTiming,liveAdmissionGranted:false});
+    if(options.mode==='qualify-only')return {state:'qualified-offline',sourceSha256:pins.sha256,firstPreviewTiming,battlesStarted:0};
     const admission=await gate('START_LIVE',{input});
     if(admission?.cancelled===true){
       const result={state:'cancelled-before-live',gate:'START_LIVE',reason:admission.reason,searchesAttempted:0,searchDispatchAttempted:false,searchDispatched:false,nativeControlOpened:false,clientStopped:false};
       await output.save('live-result.json',result);write(result);return result;
     }
-    const adoption=[],links=new Set();let searchReserved=false,searchDispatchAttempted=false,referenceAdmission;
+    const adoption=[],links=new Set();let searchReserved=false,searchDispatchAttempted=false,referenceAdmission,continueAfterModelTimeout=false;
     const runnerOptions={workspace,configurationReader:async args=>{
       const configuration=await readConfiguration(args);
       need(configuration.scope.manualReady===true&&configuration.scope.allowPonder===true&&configuration.scope.maxSets===1,'LAUNCH_SCOPE','The public live workflow requires manual readiness, pondering and one explicitly authorized set.');
+      continueAfterModelTimeout=configuration.scope.continueAfterModelTimeout===true;
       referenceAdmission=admitQualificationReference({...configuration,document,referenceFile:options.requestFile,referenceText:source.text,sourcePins:pins,profile:{provider:'codex-cli',...PROFILE,authenticationMethod:'chatgpt'}});
       return configuration;
     },codexProviderFactory:()=>({...provider,qualifyCodex:async args=>{
@@ -117,7 +127,7 @@ export async function launchWorkflow(options,{workspace=ROOT,providerFactory=cre
       qualifyPonder:async()=>{need(await verifyShadow(provider,shadow),'LAUNCH_RECEIPT','Shadow source/provider identity changed.');return shadow;},
       beforeSearch:async()=>{
         need(!searchReserved&&!searchDispatchAttempted,'LAUNCH_SEARCH_RESERVED','The one search was already reserved.');
-        await output.save('startup-adoption.json',{held:true,sourceSha256:pins.sha256,searchDispatched:false,qualificationReference:referenceAdmission,
+        await output.save('startup-adoption.json',{held:true,sourceSha256:pins.sha256,searchDispatched:false,qualificationReference:referenceAdmission,continueAfterModelTimeout,firstPreviewTiming,
           attentionAlert:{path:relative(workspace,alert.path).replaceAll('\\','/'),prepared:true,automaticActions:false},operations:adoption});
         write({state:'held-ready-awaiting-search',sourceSha256:pins.sha256});
         const released=await gate('START_SEARCH',{input});if(released?.cancelled===true)return released;

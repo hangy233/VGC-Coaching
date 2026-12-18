@@ -39,6 +39,7 @@ async function crossTeamFixture(t){
 
 test('explicit cross-team launch keeps reference reports unchanged and records a distinct exact live team',async t=>{
   const f=await crossTeamFixture(t),gates=[],calls=[];
+  f.configuration.scope.continueAfterModelTimeout=true;
   const result=await launchWorkflow({...f.options,mode:'run',session:'session.json',scope:'scope.json'},{...f.deps,input:{isTTY:true},gate:async word=>gates.push(word),
     operatorFactory:()=>({dispatch:async q=>{calls.push(q);return {result:{ready:true}};}}),run:async(_args,deps)=>{
       const configured=await deps.configurationReader({});assert.equal(configured.identity.teamId,f.configuration.identity.teamId);assert.notEqual(configured.identity.teamId,TEAM);
@@ -49,6 +50,7 @@ test('explicit cross-team launch keeps reference reports unchanged and records a
     }});
   assert.equal(result.teamId,f.configuration.identity.teamId);assert.deepEqual(gates,['START_LIVE','START_SEARCH']);assert.equal(calls.length,1);
   const adoption=JSON.parse(await readFile(join(f.workspace,'cache/new-run/startup-adoption.json'),'utf8'));
+  assert.equal(adoption.continueAfterModelTimeout,true);
   assert.equal(adoption.qualificationReference.referenceTeamId,TEAM);assert.equal(adoption.qualificationReference.liveTeamId,f.configuration.identity.teamId);assert.equal(adoption.qualificationReference.exactLiveTeamSavedRequests,false);
   assert.equal(await readFile(join(f.workspace,'requests.json'),'utf8'),f.referenceText);
 });
@@ -88,6 +90,29 @@ test('offline launcher holds both provider identities and the strict journal che
   const f=await fixture(t),result=await launchWorkflow(f.options,{...f.deps,run:()=>assert.fail('Offline qualification cannot run a battle'),gate:()=>assert.fail('Offline needs no control gate')});
   assert.equal(result.battlesStarted,0);assert.deepEqual(f.closes,[true]);assert(f.events.indexOf('main')<f.events.indexOf('shadow'));
   const record=JSON.parse(await readFile(join(f.workspace,'cache/new-run/main-budget.json'),'utf8'));assert.equal(record.conformant,true);assert.equal(record.providerQualificationMinted,false);
+  assert.deepEqual(result.firstPreviewTiming,{status:'not-tested'});
+});
+
+test('requested original-window preview failure prevents qualification and live control',async t=>{
+  const f=await fixture(t);
+  const args=parseLaunchArgs(['--run','--model-tool-qualification',f.options.requestFile,'--first-preview-timing','cache/preview.json','--output',f.options.output,'--session','session.json','--scope','scope.json']);
+  await assert.rejects(launchWorkflow(args,{...f.deps,input:{isTTY:true},
+    checkPreview:async ({file,provider})=>{
+      assert.equal(file,'cache/preview.json');assert.equal(provider,f.provider);
+      return {passed:false,windowMs:24894,room:'fixture-game',providerError:'deadline_exceeded'};
+    },gate:()=>assert.fail('No live gate after missed preview'),run:()=>assert.fail('No battle controller after missed preview')}),
+    {code:'LAUNCH_FIRST_PREVIEW_TIMING'});
+  assert(!f.events.includes('main'));assert.deepEqual(f.closes,[true]);
+  const saved=JSON.parse(await readFile(join(f.workspace,'cache/new-run/first-preview-timing.json'),'utf8'));
+  assert.equal(saved.providerError,'deadline_exceeded');
+});
+
+test('passing a supplemental preview still requires normal main and shadow qualification',async t=>{
+  const f=await fixture(t);
+  const result=await launchWorkflow({...f.options,firstPreviewTiming:'cache/preview.json'},{...f.deps,
+    checkPreview:async()=>({passed:true,windowMs:24894,room:'fixture-game'})});
+  assert.deepEqual(result.firstPreviewTiming,{status:'passed-once',windowMs:24894,room:'fixture-game'});
+  assert(f.events.includes('main')&&f.events.includes('shadow'));assert.equal(result.battlesStarted,0);
 });
 test('copied successful JSON cannot satisfy the default opaque main or shadow verifier',async t=>{
   const f=await fixture(t);delete f.deps.verifyMain;await assert.rejects(launchWorkflow(f.options,f.deps),{code:'LAUNCH_MAIN_QUALIFICATION'});assert.deepEqual(f.closes,[true]);assert(!f.events.includes('shadow'));
@@ -137,7 +162,7 @@ test('one live launch gates source adoption and search, preserving the same prov
   }});
   assert.equal(result.state,'review-required');assert.deepEqual(gates,['START_LIVE','START_SEARCH']);assert.deepEqual(calls,['status','start-next']);assert.deepEqual(f.closes,[]);
   assert(delivered.includes(recovery),'Maintained sanitized recovery envelopes must reach the manager unchanged.');
-  const adoption=JSON.parse(await readFile(join(f.workspace,'cache/new-run/startup-adoption.json'),'utf8'));assert.equal(adoption.held,true);assert.equal(adoption.searchDispatched,false);
+  const adoption=JSON.parse(await readFile(join(f.workspace,'cache/new-run/startup-adoption.json'),'utf8'));assert.equal(adoption.held,true);assert.equal(adoption.searchDispatched,false);assert.equal(adoption.continueAfterModelTimeout,false);
 });
 test('a cancelled pre-search gate never dispatches the native search or enables an alternate dispatch',async t=>{
   for(const reason of ['manager-cancelled','manager-input-closed']){

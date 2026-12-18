@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {preparePreviousGameSummary,retainPreviousGameSummary} from './game-summary.mjs';
 import {updateStrategicMemory} from './decision-context.mjs';
+import {observedOpening} from '../showdown/agent-session.mjs';
+import {UNRECONCILED_ROOM_HISTORY} from '../showdown/protocol-action.mjs';
 
 const TEAM='a'.repeat(64),PARENT='game-bestof3-gen9championsvgc2026regmcbo3-8000',GAME='battle-gen9championsvgc2026regmcbo3-8001',NEXT='battle-gen9championsvgc2026regmcbo3-8002';
 const options=state=>({state,gameId:GAME,parentId:PARENT,teamId:TEAM,account:'FixturePlayer'});
@@ -41,6 +43,49 @@ test('unknown team proof, absent end event or unverified result stays explicitly
   const summary=preparePreviousGameSummary(options(state));assert.equal(summary.source.officialResultVerified,false);assert.equal(summary.result,null);assert.equal(summary.source.status,'last-observed');
   const unfinished=fixture();unfinished.rooms[1].ended=false;assert.equal(preparePreviousGameSummary(options(unfinished)).result,null);
   const noFinalEvent=fixture();noFinalEvent.rooms[1].recentEvents=['|turn|8'];assert.equal(preparePreviousGameSummary(options(noFinalEvent)).source.finalEventObserved,false);
+});
+
+test('same-set opening facts retain displayed leads and distinguish a turn-one switch from a lead',()=>{
+  const entries=['|switch|p1a: Cup|Sinistcha, L50|100/100','|switch|p1b: Crown|Kingambit, L50|100/100',
+    '|switch|p2a: Claw|Sneasler, L50|100/100','|switch|p2b: Lake|Milotic, L50|100/100'];
+  const turnOne=['|switch|p1b: Speed|Sneasler, L50|100/100','|move|p2a: Claw|Fake Out|p1b: Speed',
+    '|move|p1a: Cup|Matcha Gotcha|p2b: Lake','|-damage|p2b: Lake|66/100'];
+  const lines=['|poke|p1|Incineroar, L50','|start',...entries,'|turn|1',...turnOne,'|turn|2','|move|p1b: Speed|Close Combat|p2b: Lake'];
+  const opening=observedOpening(lines),state=fixture();state.rooms[1].opening=opening;
+  const summary=preparePreviousGameSummary(options(state));
+  assert.deepEqual(summary.opening.leads.map(m=>m.displayedSpecies),['Sinistcha','Kingambit','Sneasler','Milotic']);
+  assert.deepEqual(summary.opening.firstTurnActionEvents,turnOne.slice(0,3));
+  assert.equal(summary.opening.omittedActionEvents,0);
+  assert(retainPreviousGameSummary(summary,{teamId:TEAM,parentId:PARENT,currentGameId:NEXT}));
+  const forged=structuredClone(summary);
+  for(const row of forged.opening.leads)row.slot=['p1a'];
+  assert.equal(retainPreviousGameSummary(forged,{teamId:TEAM,parentId:PARENT,currentGameId:NEXT}),null);
+  state.rooms[1].opening=forged.opening;assert.equal(preparePreviousGameSummary(options(state)).opening,undefined);
+  state.rooms[1].opening=opening;state.rooms[1].state.warnings=[UNRECONCILED_ROOM_HISTORY];
+  assert.equal(preparePreviousGameSummary(options(state)).opening,undefined);
+  state.rooms[1].state.warnings=['A different observation is uncertain.'];assert.deepEqual(preparePreviousGameSummary(options(state)).opening,opening);
+  assert.equal(retainPreviousGameSummary(summary,{teamId:TEAM,parentId:PARENT+'9',currentGameId:NEXT}),null);
+  state.rooms[1].ended=false;assert.equal(preparePreviousGameSummary(options(state)).opening,undefined);
+  for(const invalid of [lines.slice(2),lines.filter(line=>line!==entries[1]),[...lines,'|start'],lines.filter(line=>line!=='|turn|2')])assert.equal(observedOpening(invalid),null);
+  assert.deepEqual(observedOpening(lines.map(line=>line==='|turn|2'?'|tie':line)),opening);
+  for(const terminal of ['|tie','|tie|','|win|Opponent'])assert.equal(observedOpening(lines.flatMap(line=>line==='|turn|1'?[terminal,line]:[line])),null);
+  const illusion=observedOpening(lines.flatMap(line=>line==='|turn|2'?['|replace|p1a: Cup|Zoroark, L50|100/100',line]:[line]));
+  assert.deepEqual(illusion.leads[0],{slot:'p1a',displayedSpecies:'Sinistcha'});
+  assert(illusion.firstTurnActionEvents.some(line=>line.startsWith('|replace|')));
+});
+
+test('historical opening action output is bounded and unsafe events stay out of the next preview',()=>{
+  const entries=['p1a','p1b','p2a','p2b'].map(slot=>'|switch|'+slot+': Named|ObservedSpecies, L50|100/100');
+  const moves=['|move|p1a: password=NEVER|Fake Out|p2b: Actor',...Array(11).fill('|move|p2a: Actor|Fake Out|p1b: Actor')];
+  const opening=observedOpening(['|start|',...entries,'|turn|1',...moves,'|win|Opponent']);
+  const state=fixture();state.rooms[1].opening=opening;const summary=preparePreviousGameSummary(options(state));
+  assert.equal(summary.opening.omittedActionEvents,4);assert.equal(summary.opening.firstTurnActionEvents.length,8);
+  assert(!JSON.stringify(opening).includes('NEVER'));
+  assert(!JSON.stringify(summary).includes('NEVER'));assert(Buffer.byteLength(JSON.stringify(summary))<=4096);
+  const invalid=structuredClone(summary);invalid.opening.extra='unexpected';
+  assert.equal(retainPreviousGameSummary(invalid,{teamId:TEAM,parentId:PARENT,currentGameId:NEXT}),null);
+  state.rooms[1].opening.leads[0].displayedSpecies='https://example.invalid';assert.equal(preparePreviousGameSummary(options(state)).opening,undefined);
+  assert.equal(observedOpening(['|start',entries[0].replace('ObservedSpecies','credential=NEVER'),...entries.slice(1),'|turn|1','|turn|2']),null);
 });
 
 test('wrong team parent child account or ambiguous canonical source cannot cross the handoff',()=>{

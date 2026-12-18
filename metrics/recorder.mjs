@@ -1,15 +1,49 @@
-import {analyzeBattle} from './parser.mjs';
+import {analyzeBattle,resolveBattlePlayers} from './parser.mjs';
 import {saveBattle,registerMetricsTeam} from './store.mjs';
 import {canonicalRoom,collectBattleEvents,saveMetricsTeamSnapshot} from './import.mjs';
 import {updateTeamReport} from './live-reports.mjs';
 import {saveGameEvidence,sanitizeControlTrace} from './retention.mjs';
 import {attachVerifiedReplay} from './replay-evidence.mjs';
 
+const playerId = name => String(name ?? '').toLowerCase().replace(/[^a-z0-9]/gu, '');
+const headerTypes = new Set(['gametype', 'gen', 'tier', 'player', 'poke', 'teampreview', 'teamsize']);
+
+function namedRoomHeader(state, value, room, username, opponent) {
+  const history = state?.battleLog;
+  const side = (value.event === 'request' ? value.request : state?.request)?.side;
+  if (!Array.isArray(history) || history.length >= 2000 || state.challengePlayerConflict ||
+      canonicalRoom(state.id) !== canonicalRoom(room) ||
+      !['p1','p2'].includes(side?.id) || playerId(side.name) !== playerId(username)) return [];
+  if (value.event === 'battle-event' && history.at(-1) !== '|' + [value.type, ...value.data].join('|')) return [];
+  const header = [];
+  let gametypes = 0;
+  for (const [index, line] of history.entries()) {
+    if (typeof line !== 'string' || !line.startsWith('|')) return [];
+    const [,type,...data] = line.split('|');
+    if (type === 'gametype') {
+      if (data[0] !== 'doubles' || ++gametypes !== 1) return [];
+    }
+    // The native battle log retains rules in the header. A gameplay event or
+    // a replayed section makes this unsuitable as the original pre-preview frame.
+    if (type === 'rule') continue;
+    if (!headerTypes.has(type)) {
+      if (index === history.length - 1 && value.event === 'battle-event') break;
+      return [];
+    }
+    header.push({event:'battle-event', room, type, data});
+  }
+  const {players, ownSide, ambiguous} = resolveBattlePlayers(header, username);
+  const other = side.id === 'p1' ? 'p2' : 'p1';
+  if (gametypes !== 1 || ambiguous || ownSide !== side.id || playerId(players[other]) !== opponent) return [];
+  return value.event === 'battle-event' && headerTypes.has(value.type) ? header.slice(0,-1) : header;
+}
+
 function safeFailure(error){
   const message=typeof error?.message==='string'?error.message:'';
   if(/completed evidence differs/u.test(message))return {reasonCode:'COMPLETED_EVIDENCE_CONFLICT',detail:'A completed archive conflicts with a later observation; retained evidence was not overwritten.'};
   if(/existing evidence hash|evidence hash/u.test(message))return {reasonCode:'EVIDENCE_HASH_MISMATCH',detail:'Stored evidence could not pass its registered hash check.'};
   if(/registered snapshot roster|snapshot does not match|Team snapshot does not match/u.test(message))return {reasonCode:'TEAM_SNAPSHOT_MISMATCH',detail:'The saved exact team snapshot and report identity do not match.'};
+  if(/player identity/u.test(message))return {reasonCode:'BATTLE_PLAYER_IDENTITY_MISMATCH',detail:'The observed players could not be verified for the registered battle.'};
   if(error?.code==='METRICS_TEAM_DELETED')return {reasonCode:'TEAM_REPORT_DELETED',detail:'The exact team report was deleted or is being deleted.'};
   if(error?.code==='METRICS_TEAM_BUSY')return {reasonCode:'TEAM_REPORT_BUSY',detail:'The exact report has an active writer or cleanup transaction.'};
   if(['EACCES','EPERM'].includes(error?.code))return {reasonCode:'LOCAL_FILE_ACCESS_DENIED',detail:'A local generated-data operation was denied.'};
@@ -82,13 +116,20 @@ export function attachMetricsRecorder(client,{workspace,username,teamId,team,nam
         const log=client.state?.(room)?.battleLog||[];
         for(const line of log){const [,type,...data]=line.split('|');recoveryAppend(buffer,{event:'battle-event',type,data,room,at:Date.now()});}
         buffer.recoveryEcho=log.at(-1)||null;
-      }
+      }else if(session?.challengeOpponent)buffer.needsNamedRoomHeader=true;
     }
     return buffers.get(id);
   };
   const on=(event,handler)=>{client.on(event,handler);listeners.push([event,handler]);};
   const append=(room,value)=>{
     const b=get(room);if(!b)return;
+    if(b.needsNamedRoomHeader && (value.event==='request'||value.event==='battle-event')){
+      b.needsNamedRoomHeader=false;
+      // Named matches may become owned only when the private preview arrives.
+      // Recover the public header that the native client already observed, up
+      // to (and excluding) the event being delivered. Preserve unknown times.
+      b.events.push(...namedRoomHeader(client.state?.(room),value,room,username,session.challengeOpponent));
+    }
     if(b.recoveryCounts){
       if(value.event==='battle-event'&&b.recoveryEcho){const echo=b.recoveryEcho;b.recoveryEcho=null;if(echo===`|${value.type}|${(value.data||[]).join('|')}`)return;}
       recoveryAppend(b,{...value,room,at:Number.isFinite(value.at)&&value.at>=0?value.at:Date.now()});return;
@@ -114,7 +155,12 @@ export function attachMetricsRecorder(client,{workspace,username,teamId,team,nam
     const operational=!!b.operational,truncated=b.truncated,previewOutcome=b.previewOutcome;
     enqueue('battle:'+roomId,async()=>{
       const data=collectBattleEvents(events.filter(value=>value.event!=='control-trace')).get(roomId);if(!data)return;
-      const record=analyzeBattle({roomId,username,teamId,team,events:data.events,parentId:parent?canonicalRoom(parent):null,metadata:{source:'live-client',operational}});
+      const record=analyzeBattle({roomId,username,teamId,team,events:data.events,priorIdentities:data.priorIdentities,parentId:parent?canonicalRoom(parent):null,metadata:{source:'live-client',operational}});
+      if (session?.challengeOpponent) {
+        const foe = record.players[record.ownSide === 'p1' ? 'p2' : 'p1'];
+        if (!record.ownSide || (foe && playerId(foe) !== session.challengeOpponent) ||
+            resolveBattlePlayers(data.events, username).ambiguous) throw new Error('Named battle player identity mismatch');
+      }
       record.team={name,format:'gen9championsvgc2026regmc',roster:team.map(p=>p.species)};
       record.metadata={...(record.metadata||{}),sources:['live-client'],...(officialResult?{setResult:officialResult}:{})};
       if(operational){record.quality.operational=true;record.quality.warnings.push('Observed control fallback, inactivity or submission failure; excluded from default team comparisons.');}

@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {createRequire} from 'node:module';
 import {qualifyModelTools,hasModelToolQualificationReceipt} from './model-tool-qualification.mjs';
+import {prepareFirstPreviewTiming,firstPreviewTimingPassed} from './first-preview-timing.mjs';
+import {createCodexSessionContext} from './codex-session-context.mjs';
 import {buildModelToolContext} from './model-tool-cycle.mjs';
 import {restoreContextPayload} from './context-compaction.mjs';
 import {ISOLATED_POLICY_SOURCE} from './decision-context.mjs';
@@ -24,7 +26,7 @@ const teamText=names.map((name,index)=>`${name}\nAbility: ${abilities[index]}\nL
 const teamId=hash(Teams.pack(Teams.import(teamText))),sessionId='offline-model-tool-fixture',parentId='game-bestof3-gen9championsvgc2026regmcbo3-9800000';
 const identity={sessionId,teamId,account:'OfflineModelToolFixture'};
 const sheet=names.map((species,index)=>({species,ability:abilities[index],moves:['Protect','Tackle'],item:'',nature:'Adamant'}));
-function request({preview=false,game=1,rqid=1,materialRequired=false}={}){
+function request({preview=false,game=1,rqid=1,materialRequired=false,decisionClock}={}){
   const room=`battle-gen9championsvgc2026regmcbo3-${9800000+game}`,token=hash(`${room}:${rqid}`);
   const legalActions={pokemon:names.slice(0,preview?6:4).map((name,index)=>({ident:`p1: ${name}`,details:`${name}, L50`,condition:'100/100',active:index<2})),
     ...(preview?{teamPreview:true,maxChosenTeamSize:4}:{active:[1,2].map(()=>({moves:[{move:'Protect',target:'self',pp:10},{move:'Tackle',target:'normal',pp:20}]}))})};
@@ -34,10 +36,51 @@ function request({preview=false,game=1,rqid=1,materialRequired=false}={}){
       hp:{current:100,max:100,precision:sideId==='p1'?'server-own-exact':'server-display'},fainted:false,boosts:{},status:null,ability:abilities[index],item:'',itemKnown:true,moves:['Protect','Tackle'],volatiles:{},selection:'selected'}))});
   const state={sessionId,teamSha256:teamId,username:identity.account,connected:true,authenticated:true,stopped:false,actions:[action],rooms:[{id:room,parentId,ended:false}],
     boards:[{room,parentId,turn:preview?0:rqid,ownSide:'p1',request:{rqid},field:{weather:null,terrain:null,conditions:{}},sides:[side('p1'),side('p2')],opponentSheets:{p2:sheet},recentEvents:{lines:[]}}]};
-  const context=buildModelToolContext({state,ownTeamText:teamText,opponentSheet:sheet,...ISOLATED_POLICY_SOURCE});
+  const context=buildModelToolContext({state,ownTeamText:teamText,opponentSheet:sheet,decisionClock,...ISOLATED_POLICY_SOURCE});
   return {context,state,action,identity:structuredClone(identity),parentId,materialRequired,caseId:`fixture-${game}-${rqid}`,provenance:{kind:'synthetic-test-only',savedPosition:false}};
 }
 function sequence(){return [request({preview:true}),request({rqid:2,materialRequired:true}),request({preview:true,game:2})];}
+
+test('a fresh full preview recreates its original wire and uses its measured short deadline',()=>{
+  const decisionClock={scope:'original-admitted-decision-window',admittedAt:1100,cutoffAt:32000,modelDeadlineAt:27000,commitReserveMs:5000};
+  const {context,state,action}=request({preview:true,decisionClock}),{room,rqid}=action;
+  const binding={teamId,parentId,room,rqid,requestDigest:context.binding.requestDigest};
+  const scope={sessionId,teamId,parentId,gameId:room},frame=createCodexSessionContext().prepare({...context,scope});
+  const telemetry={telemetrySource:'codex-cli-session',startedAt:2106,dispatchAt:2500,deadlineAt:27000,sessionTurnIndex:1,sessionReused:false,
+    modelToolsEnabled:true,sessionTurnCompleted:false,modelToolManifestSha256:hash('fixture manifest'),sourceSha256:hash(frame.input),
+    instructionsSha256:hash(frame.instructions),inputBytes:Buffer.byteLength(frame.input)};
+  const savedState=structuredClone(state);
+  delete savedState.actions[0].token;delete savedState.sessionId;savedState.teamId=teamId;
+  const source={kind:'controller-preparation-source-v1',engineeringOnly:true,state:savedState};
+  const trace={kind:'isolated-model-trace',schemaVersion:1,teamId,parentId,entries:[
+    {phase:'controller-failure',runId:'same-run',binding,diagnostic:{source}},
+    {phase:'decision-failed',runId:'same-run',binding,context,telemetry}]};
+  const descriptor={parentId,archivedSessionId:sessionId,requestDigest:binding.requestDigest,traceSha256:hash(JSON.stringify(trace))};
+  const prepared=prepareFirstPreviewTiming(trace,descriptor);
+  assert.equal(prepared.evidence.windowMs,24894);
+  assert.equal(prepared.row.context.input,context.input);
+  assert.notEqual(prepared.row.identity.sessionId,sessionId);
+  assert.notEqual(prepared.evidence.offlineInputSha256,telemetry.sourceSha256);
+  assert.throws(()=>prepareFirstPreviewTiming(trace,{...descriptor,archivedSessionId:'another-session'}),/transport hashes/);
+  const later=structuredClone(trace);later.entries[1].telemetry.deadlineAt=42106;
+  assert.throws(()=>prepareFirstPreviewTiming(later,descriptor),/original model deadline/);
+  const partial=structuredClone(trace);partial.entries[0].diagnostic.source.state.actions[0].legalActions.pokemon.pop();
+  assert.throws(()=>prepareFirstPreviewTiming(partial,descriptor),/native legal menu/);
+  const setupOnly=structuredClone(trace);delete setupOnly.entries[1].telemetry.dispatchAt;
+  assert.throws(()=>prepareFirstPreviewTiming(setupOnly,descriptor),/reached a fresh/);
+});
+
+test('a legal 30-second preview cannot pass a 24,894 ms timing sample even if it fits 40 seconds',()=>{
+  const startedAt=10000,windowMs=24894,deadlineAt=startedAt+windowMs;
+  const report={startedAt,windowMs,deadlineAt,generationReceiptVerified:true,actualToolReturns:true,offlineInputSha256:'frame',instructionsSha256:'instructions',originalModelToolManifestSha256:'tools',
+    telemetry:{sessionTurnIndex:1,sessionReused:false,sessionTurnCompleted:true,sourceSha256:'frame',instructionsSha256:'instructions',modelToolManifestSha256:'tools',
+      deadlineAt,startedAt:startedAt+20,finalReceivedAt:deadlineAt-2},localChoice:{at:deadlineAt-1},result:{status:'submitted'}};
+  assert.equal(firstPreviewTimingPassed(report),true);
+  for(const changes of [{localChoice:{at:deadlineAt}},{localChoice:{at:startedAt+30000}},{windowMs:40000},{actualToolReturns:false},
+    {generationReceiptVerified:false},{localChoice:null},{telemetry:{...report.telemetry,sessionReused:true}},{telemetry:{...report.telemetry,finalReceivedAt:deadlineAt}}]){
+    assert.equal(firstPreviewTimingPassed({...report,...changes}),false);
+  }
+});
 function fakeProvider({research=true,late=false,wrongChoice=false}={}){
   const calls=[],resets=[];let game=null,index=0,time=10000;
   const decisionProvider={kind:'codex-cli',model:'gpt-6.1-sol',reasoningEffort:'medium',callDecision:async input=>{
@@ -148,6 +191,28 @@ test('advertised compact interface requires its verified saved-source route and 
   assert.equal(result.compactCatalogAdvertised,true);assert.equal(result.compactChoiceSimulationQualified,false);assert.equal(result.modelDetectedResearchQualified,false);
   assert.equal(result.qualified,false);assert.equal(result.joinedCompactQualificationReceipts.length,0);assert.equal(native.calls.length,0);assert.equal(answers.length,1);
   assert.match(JSON.stringify(answers[0]),/verified genuine start prefix/u);assert.equal(hasModelToolQualificationReceipt(provider,result),false);
+});
+
+test('a fresh-game failure before generation preserves the completed cases and refuses admission',async()=>{
+  const provider=fakeProvider(),requests=sequence();
+  const report=await qualifyModelTools({provider,requests,now:provider.now,connect:async()=>({
+    client:fakeNative(),
+    registerQualificationCase:async spec=>{
+      if(spec.contexts[0].source.room===requests[2].action.room){
+        throw Object.assign(new Error('Fixture registration failed'),{code:'fixture_registration_failed'});
+      }
+      return {status:'registered',caseId:spec.caseId};
+    },
+    close:async()=>{},
+  })});
+  assert.equal(report.rows.length,3);
+  assert.equal(report.rows[0].telemetry.sessionTurnIndex,1);
+  assert.equal(report.rows[1].telemetry.sessionTurnIndex,2);
+  assert.equal(report.rows[2].error.code,'fixture_registration_failed');
+  assert.equal(report.rows[2].telemetry,undefined);
+  assert.equal(report.sessionContinuityQualified,false);
+  assert.equal(report.qualified,false);
+  assert.equal(hasModelToolQualificationReceipt(provider,report),false);
 });
 
 test('missing, altered or stale full guidance, native request and scope are rejected before generation',async()=>{

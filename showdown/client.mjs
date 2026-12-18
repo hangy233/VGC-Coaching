@@ -3,7 +3,7 @@ import {createHash} from 'node:crypto';
 import {stripVTControlCharacters} from 'node:util';
 import {createBattleState,reduceBattleLine,reduceBattleRequest,battleStateSnapshot,invalidateOwnPpObservation} from './battle-state.mjs';
 import {validateChoice as compileChoice} from './choice-validation.mjs';
-import {cantActionAttribution,ordinaryMoveExecution} from './protocol-action.mjs';
+import {cantActionAttribution,ordinaryMoveExecution,UNRECONCILED_ROOM_HISTORY} from './protocol-action.mjs';
 export const FORMAT = 'gen9championsvgc2026regmcbo3';
 export const FIXED_TEAM_SHA256 = 'e80b1aaaf56dff7456904ca7fe54ff5e8048fe541031b76ad50cbe96e34f68b2';
 export const SOCKET = 'wss://sim3.psim.us/showdown/websocket';
@@ -20,9 +20,24 @@ export function compareTimerObservations(a,b) {
 }
 const digestMove = value => typeof value==='string' ? value.toLowerCase().replace(/[^a-z0-9]/g,'') : null;
 const replayID = value => battleRoomIdentity(value)?.replace(/^battle-/, '');
+function replayParticipants(history) {
+  const participants = {};
+  let finished = false;
+  for (const line of history) {
+    if (/^\|(?:win\|[^|\r\n]+|tie\|?)$/.test(line)) finished = true;
+    const player = /^\|player\|(p[12])\|([^|]*)/.exec(line);
+    // Empty player rows announce a vacant slot, including departures after a result.
+    if (!player || !player[2]) continue;
+    const [, side, name] = player, id = userID(name);
+    check(id && (participants[side] === id || (!finished && !participants[side])), 'Replay player identity changed or was only recorded after the result');
+    participants[side] = id;
+  }
+  check(participants.p1 && participants.p2 && participants.p1 !== participants.p2, 'Replay lacks distinct players on both sides');
+  return participants;
+}
 const MAX_REPLAY_BYTES = 8 * 1024 * 1024;
 const isMcFormat = value => ['gen9championsvgc2026regmc', FORMAT].includes(userID(value));
-const OUTGOING_ACTIONS = new Set(['authenticate','join-room','upload-team','search','cancel-search','choose','ready','forfeit','set-timer','save-replay','set-matchmaking-policy']);
+const OUTGOING_ACTIONS = new Set(['authenticate','join-room','upload-team','search','cancel-search','challenge-opponent','accept-challenge','cancel-challenge','friend-request','choose','ready','forfeit','set-timer','save-replay','set-matchmaking-policy']);
 const emptyTransport = () => ({incomingFrames:0,lastIncomingAt:null,outgoingAttempts:0,lastOutgoingAt:null,lastOutgoingAction:null});
 const SEARCH_MAINTENANCE_REJECTIONS = new Set([
   'The server will be restarting soon. Best-of-3 battles cannot be started at this time.',
@@ -106,12 +121,18 @@ function mergeHistory(source, target) {
 
 /** A protocol transport, never a strategy engine. No automatic decisions or retries. */
 export class ShowdownClient extends EventEmitter {
-  constructor({WebSocketImpl = globalThis.WebSocket, now = Date.now, log = () => {}, broker = null, expectedTeamHash = FIXED_TEAM_SHA256} = {}) {
+  constructor({WebSocketImpl = globalThis.WebSocket, now = Date.now, log = () => {}, broker = null, expectedTeamHash = FIXED_TEAM_SHA256, challengeOpponent, acceptIncomingChallenge=false} = {}) {
     super(); check(typeof expectedTeamHash === 'string' && /^[a-f0-9]{64}$/.test(expectedTeamHash), 'Expected an approved SHA-256 team hash'); this.WebSocketImpl = WebSocketImpl; this.now = now; this.log = log; this.broker = broker;
     this.expectedTeamHash = expectedTeamHash; this.rooms = new Map(); this.roomAliases = new Map(); this.observationSequence = 0; this.connected = false; this.authenticated = false; this.epoch = 0;
     this.sent = new Set(); this.grants = new Map(); this.pendingReplay = null; this.replayRequests = new Map(); this.replays = []; this.formats = ''; this.searchGeneration = 0; this.searchPending = false; this.searchObservedActive = false;
     this.transport = emptyTransport();this.localCloseRequested=false;
     this.ladderBotSetting=null;this.blockBotsAttempt=null;
+    check(challengeOpponent===undefined || typeof challengeOpponent==='string' && /^[a-z0-9]{1,18}$/u.test(challengeOpponent),'Expected a canonical Showdown challenge opponent');
+    Object.defineProperty(this,'challengeOpponent',{value:challengeOpponent});
+    check(typeof acceptIncomingChallenge==='boolean' && (!acceptIncomingChallenge || challengeOpponent),'Incoming challenge mode requires a named opponent');
+    Object.defineProperty(this,'acceptIncomingChallenge',{value:acceptIncomingChallenge});
+    this.incomingOffer=null;
+    this.challengeAttempt=null;
   }
   audit(event, data = {}) { this.log({time: this.now(), event, ...data}); }
   resolveRoom(id) { return this.roomAliases.get(id) || id; }
@@ -142,7 +163,7 @@ export class ShowdownClient extends EventEmitter {
     const battle=structuredClone(!source.battleLog.length && target?.battleLog.length ? target.battle : source.battle);
     if(source.battleLog.length && target?.battleLog.length) {
       if(history.reconciled)for(const line of history.tail)reduceBattleLine(battle,line,{now:this.now,epoch:this.epoch,connected:this.connected});
-      else battle.warnings.push('Room rename histories could not be reconciled; previously observed battle state was retained. Inspect fresh server state.');
+      else battle.warnings.push(UNRECONCILED_ROOM_HISTORY);
     }
     invalidateOwnPpObservation(battle,'Room history merged or renamed');
     if(requestRecord)reduceBattleRequest(battle,requestRecord.request,{now:this.now,epoch:this.epoch,connected:this.connected});
@@ -162,6 +183,13 @@ export class ShowdownClient extends EventEmitter {
       readyRevision:Math.max(...records.map(record=>record.readyRevision)),
       forfeitPending:records.find(record=>record.forfeitPending)?.forfeitPending || null,
       readyPrompt:current.readyPrompt || records.find(record=>record.readyPrompt)?.readyPrompt || null};
+    if(this.challengeOpponent){
+      merged.challengeTitle=records.map(record=>record.challengeTitle).filter(Boolean).sort((a,b)=>b.sequence-a.sequence)[0];
+      merged.challengeLinks=[...new Set(records.flatMap(record=>record.challengeLinks||[]))];
+      merged.challengePlayers=Object.assign({},...records.map(record=>record.challengePlayers));
+      merged.challengePlayerConflict=records.some(record=>record.challengePlayerConflict ||
+        Object.entries(record.challengePlayers||{}).some(([side,name])=>merged.challengePlayers[side]!==name));
+    }
     merged.pendingRejectedRequest=null;merged.rejectedClockWindow=null;
     if(requestRecord) {
       for(const key of ['request','epoch','receivedAt','requestSequence','confirmedChoice'])merged[key]=requestRecord[key];
@@ -198,28 +226,31 @@ export class ShowdownClient extends EventEmitter {
   async connect({timeoutMs = 15000} = {}) {
     check(!this.ws || this.ws.readyState > 1, 'Socket already open or connecting');
     this.epoch++; this.authenticated = false; this.challenge = null; this.expectedUser = null;
+    this.challengeAttempt=null;
+    this.incomingOffer=null;
     this.ladderBotSetting=null;this.blockBotsAttempt=null;
     this.transport = emptyTransport();this.localCloseRequested=false;
     this.grants.clear(); this.teamHash = null; this.pendingReplay = null; this.searchState = null; this.searchPending = false; this.searchObservedActive = false;
     for (const r of this.rooms.values()) { r.epoch = -1; r.readyPrompt = null;r.pendingRejectedRequest=null;r.rejectedClockWindow=null; invalidateOwnPpObservation(r.battle,'Connection changed'); }
     const epoch=this.epoch,ws = this.ws = new this.WebSocketImpl(SOCKET);
-    ws.addEventListener('message', e => {if(this.ws!==ws||this.epoch!==epoch)return; try { this.receive(String(e.data)); } catch { for(const r of this.rooms.values())invalidateOwnPpObservation(r.battle,'Protocol error'); this.audit('protocol-error'); this.emit('protocol-error'); } });
+    ws.addEventListener('message', e => {if(this.ws!==ws||this.epoch!==epoch)return; try { this.receive(String(e.data)); } catch { this.incomingOffer=null;for(const r of this.rooms.values())invalidateOwnPpObservation(r.battle,'Protocol error'); this.audit('protocol-error'); this.emit('protocol-error'); } });
     ws.addEventListener('close', event => {
       if(this.ws!==ws||this.epoch!==epoch)return;
       const closeCode=Number.isInteger(event?.code)&&event.code>=1000&&event.code<=4999?event.code:null;
       const reasonCode=closeCode===1000?'ws-close-normal':closeCode===1001?'ws-close-going-away':closeCode===1006?'ws-close-abnormal':closeCode===1008?'ws-close-policy':closeCode===1011?'ws-close-server-error':'ws-close-unclassified';
       const observation={at:this.now(),closeCode,closeWasClean:typeof event?.wasClean==='boolean'?event.wasClean:null,localCloseRequested:this.localCloseRequested,reasonCode,reasonTextRetained:false};
       this.transport.lastDisconnect=observation;
+      this.incomingOffer=null;
       this.connected = false; this.authenticated = false;this.ladderBotSetting=null; this.grants.clear(); for(const r of this.rooms.values()){r.pendingRejectedRequest=null;r.rejectedClockWindow=null;invalidateOwnPpObservation(r.battle,'Disconnected');}
       this.audit('disconnected',observation);this.emit('disconnected',observation);
     });
     await new Promise((resolve, reject) => {
       const timer = setTimeout(() => { ws.close(); reject(new Error('Connection timed out; no retry attempted')); }, timeoutMs);
       ws.addEventListener('open', () => { clearTimeout(timer);if(this.ws!==ws||this.epoch!==epoch){reject(new Error('Connection changed before open; no retry attempted'));return;} this.connected = true; this.audit('connected', {epoch:this.epoch}); resolve(); }, {once:true});
-      ws.addEventListener('error', () => {clearTimeout(timer);if(this.ws===ws&&this.epoch===epoch)for(const r of this.rooms.values())invalidateOwnPpObservation(r.battle,'Transport error'); reject(new Error('WebSocket connection failed; no alternate route attempted')); }, {once:true});
+      ws.addEventListener('error', () => {clearTimeout(timer);if(this.ws===ws&&this.epoch===epoch){this.incomingOffer=null;for(const r of this.rooms.values())invalidateOwnPpObservation(r.battle,'Transport error');} reject(new Error('WebSocket connection failed; no alternate route attempted')); }, {once:true});
     });
   }
-  close() { this.localCloseRequested=true;this.ladderBotSetting=null;for(const r of this.rooms.values()){r.pendingRejectedRequest=null;r.rejectedClockWindow=null;invalidateOwnPpObservation(r.battle,'Connection closing');} this.ws?.close(); }
+  close() { this.localCloseRequested=true;this.incomingOffer=null;this.ladderBotSetting=null;for(const r of this.rooms.values()){r.pendingRejectedRequest=null;r.rejectedClockWindow=null;invalidateOwnPpObservation(r.battle,'Connection closing');} this.ws?.close(); }
   // An externally approved secure broker must perform login. Never read browser cookies,
   // tokens, environment passwords, command-line secrets, or chat credentials here.
   async authenticate(username, {approved = false} = {}) {
@@ -254,6 +285,18 @@ export class ShowdownClient extends EventEmitter {
       if(type==='noinit' && parts[0]==='rename' && room){if(this.renameRoom(room,parts[1]))room=this.resolveRoom(room);continue;}
       const r = room ? this.state(room) : null;
       if(r)r.observedSequence=++this.observationSequence;
+      if(this.challengeOpponent && this.connected && this.authenticated){
+        if(!room && type==='pm')this.observeChallengeMessage(parts);
+        if(room.startsWith('game-bestof3-') && type==='title'){
+          r.challengeTitle={players:value.split(' vs. ').map(userID),epoch:this.epoch,sequence:this.observationSequence};
+          this.emit('challenge-evidence',{room});
+        }
+        if(room.startsWith('battle-') && type==='player' && ['p1','p2'].includes(parts[0]) && parts[1]){
+          const player=userID(parts[1]);r.challengePlayers ||= {};
+          if(r.challengePlayers[parts[0]] && r.challengePlayers[parts[0]]!==player)r.challengePlayerConflict=true;
+          r.challengePlayers[parts[0]]=player;
+        }
+      }
       if(r && type==='teampreview')r.previewObserved=true;
       if(r && gameplayLine(line)){r.startedObserved=true;r.startedObservedEpoch=this.epoch;r.pendingRejectedRequest=null;r.rejectedClockWindow=null;}
       if(r && type !== 'request') {
@@ -263,6 +306,7 @@ export class ShowdownClient extends EventEmitter {
       if (type === 'challstr') { this.challenge = value; this.emit('challenge'); continue; }
       if (type === 'updateuser') {
         this.authenticated = parts[1] === '1' && !!this.expectedUser && userID(parts[0]) === this.expectedUser;
+        if(room || !this.authenticated)this.incomingOffer=null;
         // Retain only this server preference, never arbitrary account settings.
         // Missing/malformed, room-scoped or wrong-identity updates invalidate it.
         this.ladderBotSetting=null;
@@ -277,6 +321,7 @@ export class ShowdownClient extends EventEmitter {
       }
       if (type === 'formats') { this.formats = value; continue; }
       if (type === 'updatesearch') {
+        if(room && this.challengeOpponent)continue;
         const state = JSON.parse(value);
         check(Array.isArray(state.searching) && (state.games === null || (state.games && typeof state.games === 'object' && !Array.isArray(state.games))), 'Invalid search state');
         // The official room rename notice is sent only to connections already
@@ -297,7 +342,8 @@ export class ShowdownClient extends EventEmitter {
         if(state.games)state.games=Object.fromEntries(Object.entries(state.games).map(([id,title])=>[this.resolveRoom(id),title]));
         this.searchState = state;
         const active = state.searching.length > 0 || Object.keys(state.games || {}).length > 0;
-        if (active) this.searchObservedActive = true;
+        if(this.challengeOpponent)this.settleCompletedChallenge();
+        else if (active) this.searchObservedActive = true;
         else if (this.searchPending && this.searchObservedActive) { this.searchPending = false; this.searchObservedActive = false; this.searchGeneration++; }
         this.emit('search-state',this.searchState); continue;
       }
@@ -309,7 +355,15 @@ export class ShowdownClient extends EventEmitter {
           state.request&&state.epoch===this.epoch || state.readyPrompt?.epoch===this.epoch ||
           state.startedObserved&&state.startedObservedEpoch===this.epoch
         ));
-        if(type==='popup' && !r && this.authenticated && this.searchPending && this.searchState && !this.searchState.searching.length && !Object.keys(this.searchState.games||{}).length && !activeRequest && SEARCH_MAINTENANCE_REJECTIONS.has(value)){
+        if(type==='popup' && !r && this.challengeOpponent && !activeRequest){
+          if(this.acceptIncomingChallenge && value===this.challengeOpponent+' is not challenging you. Maybe they cancelled before you accepted?'){
+            this.incomingOffer=null;
+            this.rejectChallenge('incoming-offer-unavailable');
+          }
+          const rejected=/^The user '([^'|]+)' (was not found|is not accepting challenges right now)\.$/u.exec(value);
+          if(rejected && userID(rejected[1])===this.challengeOpponent)this.rejectChallenge(rejected[2]==='was not found'?'opponent-offline':'opponent-blocks-challenges');
+        }
+        if(type==='popup' && !r && !this.challengeOpponent && this.authenticated && this.searchPending && this.searchState && !this.searchState.searching.length && !Object.keys(this.searchState.games||{}).length && !activeRequest && SEARCH_MAINTENANCE_REJECTIONS.has(value)){
           const generation=this.searchGeneration;
           this.searchPending=false;this.searchObservedActive=false;this.searchGeneration++;
           // The popup carries no server attempt ID; correlation is bounded to
@@ -372,6 +426,10 @@ export class ShowdownClient extends EventEmitter {
       if(r && (type==='init' || trustedHTML))r.subscriptionEpoch=this.epoch;
       if (trustedHTML && r) {
         for (const match of value.matchAll(/href="\/(battle-[a-z0-9-]+)"/g)) {const child=this.resolveRoom(match[1]);if(!r.children.includes(child))r.children.push(child);}
+        if(this.challengeOpponent && room.startsWith('game-bestof3-') && ['uhtml','uhtmlchange'].includes(type) && /^game[1-3]$/u.test(parts[0])){
+          const link=/^<a href="\/(battle-gen9championsvgc2026regmcbo3-\d+(?:-[a-z0-9]+pw)?)">[^<>]*<\/a>$/u.exec(parts[1]);
+          if(link){r.challengeLinks||=[];if(!r.challengeLinks.includes(link[1]))r.challengeLinks.push(link[1]);this.emit('challenge-evidence',{room});}
+        }
         const ready = value.match(/value="\/msgroom ([a-z0-9-]+),\/confirmready"/);
         if (!ready && type === 'c' && parts[0] === '~' && parts.slice(1).join('|').startsWith('/uhtml controls,')) {
           if (r.readyParent) this.state(r.readyParent).readyPrompt = null;
@@ -444,6 +502,12 @@ export class ShowdownClient extends EventEmitter {
       requestStatus:serverAllowLadderBots===false?'confirmed':this.blockBotsAttempt?.epoch===this.epoch?this.blockBotsAttempt.status:'not-requested',
       limitation:'This observes the server ladder-bot preference, not whether an account is automated. Server-designated bot and opt-in matchmaking rules still apply; no human-only guarantee is inferred.'};
   }
+  addChallengeOpponentFriend() {
+    const opponent = this.challengeOpponent;
+    check(typeof opponent === 'string' && /^[a-z0-9]{1,18}$/.test(opponent) && this.expectedUser && this.expectedUser !== opponent, 'Distinct bound challenge opponent required for a friend request');
+    this.send('friend-request', '', `/friend add ${opponent}`, `friend-request:${this.expectedUser}:${opponent}`);
+    return {opponent, status:'sent-not-acknowledged'};
+  }
   blockLadderBots(){
     check(this.connected&&this.authenticated&&typeof this.expectedUser==='string'&&this.expectedUser,'Authenticated account identity required for bot exclusion');
     if(this.matchmakingStatus().confirmed)return {...this.matchmakingStatus(),sent:false};
@@ -461,6 +525,12 @@ export class ShowdownClient extends EventEmitter {
   send(action, room, command, key) {
     check(this.connected && this.authenticated, 'Authenticated connection required');
     check(!room || room===this.resolveRoom(room), 'Room was renamed; inspect fresh state');
+    if(this.challengeOpponent && ['ready','forfeit','choose','set-timer'].includes(action)){
+      const attempt=this.currentChallenge();
+      const parent=Object.keys(this.searchState?.games||{}).find(id=>battleRoomIdentity(id)===attempt?.parentId);
+      check(parent && this.challengeParentMatches(parent) && (['ready','forfeit'].includes(action)?room===parent:this.challengeChildMatches(room,parent)),
+        'Current server room and participants must match the bound challenge before battle actions');
+    }
     if(['choose','ready'].includes(action))check(!this.pendingForfeit(room), 'BO3 forfeit was sent or is uncertain; await the official parent result');
     check(!room || roomID(room), 'Invalid room'); check(!/[\r\n]/.test(command), 'Invalid command');
     const grantKey = `${action}:${room}`, grant = this.grants.get(grantKey);
@@ -511,6 +581,7 @@ export class ShowdownClient extends EventEmitter {
     return {sha256:hash, acknowledged:false};
   }
   search() {
+    check(!this.challengeOpponent,'This session is bound to a named challenge');
     check(this.teamHash, 'Upload approved team first');
     check(!this.searchPending && (!this.searchState || (!this.searchState.searching.length && !Object.keys(this.searchState.games || {}).length)), 'Search or set still active or unacknowledged');
     check(this.formats.split('|').some(entry => userID(entry.split(',')[0]) === FORMAT), 'Live server has not advertised requested format');
@@ -523,7 +594,110 @@ export class ShowdownClient extends EventEmitter {
     const key = `join:${this.epoch}:${room}`; check(!this.sent.has(key), 'Room already joined this connection');
     this.sent.add(key); this.recordOutgoing('join-room'); this.ws.send(`|/join ${room}`); this.audit('joined',{room});
   }
-  cancelSearch() { this.send('cancel-search','', `/cancelsearch ${FORMAT}`, `cancel:${this.epoch}:${this.teamHash}:${this.searchGeneration}`); }
+  cancelSearch() {
+    check(!this.challengeOpponent,'This session is bound to a named challenge');
+    this.send('cancel-search','', `/cancelsearch ${FORMAT}`, `cancel:${this.epoch}:${this.teamHash}:${this.searchGeneration}`);
+  }
+  startChallenge(opponent) {
+    check(this.connected && this.authenticated && this.expectedUser && opponent===this.challengeOpponent && opponent && opponent!==this.expectedUser,'Named challenge identity differs from this session');
+    check(this.teamHash===this.expectedTeamHash && this.formats.split('|').some(entry=>userID(entry.split(',')[0])===FORMAT),'Approved team and server-advertised challenge format required');
+    check(!this.searchPending && this.searchState && !this.searchState.searching.length && !Object.keys(this.searchState.games||{}).length,'Named challenge requires confirmed idle');
+    if(this.acceptIncomingChallenge)check(this.currentIncomingChallenge(),'No current incoming M-C BO3 offer from the bound opponent');
+    const key=`challenge:${this.epoch}:${this.teamHash}:${this.searchGeneration}:${opponent}`;
+    const attempt={account:this.expectedUser,opponent,epoch:this.epoch,generation:this.searchGeneration,status:'reserved',startSequence:this.observationSequence,
+      previousRooms:new Set([...this.rooms.keys()].map(battleRoomIdentity)),parentId:null,cancelReserved:false};
+    this.challengeAttempt=attempt;this.searchPending=true;
+    if(this.acceptIncomingChallenge)this.incomingOffer=null;
+    try {
+      if(this.acceptIncomingChallenge)this.send('accept-challenge','',`/accept ${opponent}`,key);
+      else this.send('challenge-opponent','',`/challenge ${opponent}, ${FORMAT}`,key);
+      if(attempt.status==='reserved')attempt.status=this.acceptIncomingChallenge?'accept-sent-not-acknowledged':'sent-not-acknowledged';
+    } catch(error) {
+      if(this.sent.has(key)){if(attempt.status==='reserved')attempt.status='send-uncertain';}
+      else {this.challengeAttempt=null;this.searchPending=false;}
+      throw error;
+    }
+  }
+  currentChallenge() {
+    const attempt=this.challengeAttempt;
+    return this.connected && this.authenticated && attempt?.epoch===this.epoch && attempt.account===this.expectedUser ? attempt : null;
+  }
+  challengeParentMatches(room) {
+    const attempt=this.currentChallenge(), id=battleRoomIdentity(room), state=this.rooms.get(this.resolveRoom(room)), title=state?.challengeTitle;
+    return !!(attempt && id?.startsWith('game-bestof3-') && !attempt.previousRooms.has(id) && (!attempt.parentId || attempt.parentId===id) &&
+      title?.epoch===attempt.epoch && title.sequence>attempt.startSequence && title.players.length===2 && title.players.includes(attempt.account) && title.players.includes(attempt.opponent));
+  }
+  challengeChildMatches(room,parent) {
+    const attempt=this.currentChallenge(),record=this.rooms.get(this.resolveRoom(room)),parentRecord=this.rooms.get(this.resolveRoom(parent));
+    const side=record?.request?.side, players=record?.challengePlayers;
+    return !!(attempt && attempt.parentId===battleRoomIdentity(parent) && this.challengeParentMatches(parent) &&
+      parentRecord?.challengeLinks?.some(id=>this.resolveRoom(id)===this.resolveRoom(room)) && !record?.challengePlayerConflict &&
+      record?.epoch===this.epoch && ['p1','p2'].includes(side?.id) && userID(String(side.name||''))===attempt.account &&
+      players?.[side.id]===attempt.account && players[side.id==='p1'?'p2':'p1']===attempt.opponent);
+  }
+  bindChallengeParent(room) {
+    const attempt=this.currentChallenge();
+    check(this.searchPending && Object.hasOwn(this.searchState?.games||{},room) && this.challengeParentMatches(room),'BO3 parent does not match the named challenge');
+    attempt.parentId=battleRoomIdentity(room);attempt.status='matched';
+  }
+  settleCompletedChallenge() {
+    const attempt=this.currentChallenge();
+    if(!attempt?.parentId || attempt.status!=='matched' || !this.searchState || this.searchState.searching.length || Object.keys(this.searchState.games||{}).length)return;
+    if(![...this.rooms.values()].some(room=>battleRoomIdentity(room.id)===attempt.parentId && room.ended))return;
+    attempt.status='complete';this.searchPending=false;this.searchGeneration++;
+  }
+  rejectChallenge(reasonCode) {
+    const attempt=this.currentChallenge();
+    if(!attempt || !this.searchPending || attempt.parentId || !this.searchState || Object.keys(this.searchState.games||{}).length || this.searchState.searching.length)return;
+    attempt.status=reasonCode;this.searchPending=false;this.searchGeneration++;
+    this.emit('search-rejected',{reasonCode,generation:attempt.generation,at:this.now(),contextBound:true});
+  }
+  currentIncomingChallenge() {
+    const offer=this.incomingOffer;
+    return this.acceptIncomingChallenge && this.connected && this.authenticated && !this.localCloseRequested &&
+      offer && offer.epoch===this.epoch && offer.account===this.expectedUser && offer.opponent===this.challengeOpponent ? offer : null;
+  }
+  observeIncomingChallenge(parts) {
+    const [sender,recipient,message]=parts;
+    if(parts.length<3 || !(message==='/challenge' || message.startsWith('/challenge ')))return;
+    const from=userID(sender),to=userID(recipient);
+    const incoming=from===this.challengeOpponent && to===this.expectedUser;
+    if(!incoming && !(from===this.expectedUser && to===this.challengeOpponent))return;
+    // A plain native battle offer has a format, team format and three empty UI
+    // fields. Custom invitations and changed formats replace the old evidence.
+    const valid=incoming && !this.searchPending && !this.localCloseRequested && message==='/challenge '+FORMAT &&
+      parts[3]===FORMAT && parts.length===7 && parts.slice(4).every(value=>value==='');
+    this.incomingOffer=valid?Object.freeze({opponent:from,account:to,format:FORMAT,epoch:this.epoch,observedAt:this.now()}):null;
+    this.emit('challenge-evidence',{});
+  }
+  observeChallengeMessage(parts) {
+    if(this.acceptIncomingChallenge)this.observeIncomingChallenge(parts);
+    const attempt=this.currentChallenge();
+    if(!attempt || !this.searchPending || attempt.parentId || parts.length<3)return;
+    const [sender,recipient,message]=parts,from=userID(sender),to=userID(recipient);
+    const outgoing=from===attempt.account && to===attempt.opponent;
+    if(!outgoing && !(from===attempt.opponent && to===attempt.account))return;
+    if(!this.acceptIncomingChallenge && outgoing && message==='/challenge '+FORMAT && parts[3]===FORMAT){
+      attempt.status='invite-observed';attempt.inviteObserved=true;
+    } else if(parts.length===3 && message==='/challenge'){
+      if(attempt.removalReason && attempt.inviteObserved)this.rejectChallenge(attempt.removalReason);
+      else attempt.status='invite-cleared-awaiting-match';
+    } else if(attempt.inviteObserved && parts.length===3){
+      const declined=/^\/nonotify (.+) rejected the challenge\.$/u.exec(message);
+      const cancelled=/^\/log (.+) cancelled the challenge\.$/u.exec(message);
+      if(!outgoing && declined && userID(declined[1])===attempt.opponent)attempt.removalReason='opponent-declined';
+      else if(outgoing && attempt.cancelReserved && cancelled && userID(cancelled[1])===attempt.account)attempt.removalReason='challenge-cancelled';
+      else return;
+    } else return;
+    this.emit('challenge-evidence',{});
+  }
+  cancelChallenge() {
+    check(!this.acceptIncomingChallenge,'An incoming challenge acceptance cannot be cancelled or replayed');
+    const attempt=this.currentChallenge();
+    check(attempt && this.searchPending && !attempt.parentId && !attempt.cancelReserved,'No uncancelled pending named challenge');
+    attempt.cancelReserved=true;
+    this.send('cancel-challenge','',`/cancelchallenge ${attempt.opponent}`,`cancel-challenge:${attempt.epoch}:${attempt.generation}:${attempt.opponent}`);
+  }
   validateChoice(room, {rqid, revision, actions, deadlineAt}) {
     check(roomID(room), 'Invalid room ID');
     check(room === this.resolveRoom(room), 'Room was renamed; inspect fresh state');
@@ -598,20 +772,20 @@ export class ShowdownClient extends EventEmitter {
     const formats=[data.format,data.formatid,...lines.filter(line=>line.startsWith('|tier|')).map(line=>line.slice(6))].filter(format=>typeof format==='string' && format.trim());
     for(const format of formats)check(isMcFormat(format),'Replay format does not match M-C');
     if(username) {
-      const players=lines.filter(line=>/^\|player\|p[12]\|/.test(line)).map(line=>line.split('|')[3]);
-      check(players.some(name=>userID(name)===userID(username)),'Replay does not identify the authorized player');
+      const localPlayers=replayParticipants(state.battleLog), replayPlayers=replayParticipants(lines);
+      check(localPlayers.p1===replayPlayers.p1 && localPlayers.p2===replayPlayers.p2,'Replay players differ from the observed battle');
+      check(Object.values(replayPlayers).includes(userID(username)),'Replay does not identify the authorized player');
+      check(result[1]==='tie' || Object.values(replayPlayers).includes(userID(result[2])),'Replay winner is not an observed player');
       if(!lines.includes('|start') && !lines.includes('|start|')){
         // A server-confirmed concession can finish during team preview. Its
         // missing start is valid only with exact local preview/player evidence;
         // this cannot excuse a truncated battle that actually began.
-        const local=state.battleLog,localPlayers={},replayPlayers={};
-        for(const [history,target] of [[local,localPlayers],[lines,replayPlayers]])for(const line of history){const match=/^\|player\|(p[12])\|([^|]+)/.exec(line);if(match)target[match[1]]=userID(match[2]);}
+        const local=state.battleLog;
         check(state.ended && state.previewObserved && !state.startedObserved && !local.some(gameplayLine) && lines.some(line=>/^\|teampreview(?:\||$)/.test(line)) && !lines.some(gameplayLine),'Replay is missing its battle start');
-        check(formats.length>0 && ['p1','p2'].every(side=>localPlayers[side] && localPlayers[side]===replayPlayers[side]) && (result[1]==='tie' || Object.values(replayPlayers).includes(userID(result[2]))),'Replay preview concession lacks exact format or player evidence');
+        check(formats.length>0,'Replay preview concession lacks exact format evidence');
       }
       const maxTurn=history=>Math.max(0,...history.filter(line=>/^\|turn\|\d+$/.test(line)).map(line=>Number(line.slice(6))));
       check(maxTurn(lines)>=maxTurn(state.battleLog),'Replay is shorter than the observed completed battle');
-      for(const name of state.battleLog.filter(line=>/^\|player\|p[12]\|/.test(line)).map(line=>line.split('|')[3]))check(players.some(player=>userID(player)===userID(name)),'Replay players differ from the observed battle');
     }
     pending.verified=true;pending.verifiedAt=new Date(this.now()).toISOString();pending.status='verified';
     const verified={...pending};if(!this.replays.some(replay=>replay.room===pending.room))this.replays.push(verified);

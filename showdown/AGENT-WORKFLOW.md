@@ -76,6 +76,8 @@ With authorization, use the idle timer policy or startup `--battle-timer`. The n
 
 ### Maintained SDK operator and immediate recovery
 
+The one-set scope can enable `continueAfterModelTimeout`. After a settled model deadline with a verified unsent choice, the same controller can author the next untouched preview, turn or replacement on that parent. Both requests keep their original deadlines. Readiness, uncertain submissions and ownership changes go to the manager. The default is manual recovery.
+
 On attention, keep draining the same runner's result stream. It retains the owner, source, original cutoff, send disposition and bounded recovery context. The next useful action protects that exact request through the available qualified recovery path or performs already-authorized containment; diagnosis and long reporting wait.
 
 A typed known-not-sent failure can permit an explicitly corrected request within its original deadline. Uncertain stage/send/search operations are reconciled without blind retry. Do not construct a new helper, switch provider, authenticate or launch a competing controller during the clock. A successful outer wrapper is not proof its nested operation submitted anything.

@@ -70,7 +70,7 @@ export function modelToolDefinitions(catalog){
 }
 
 export async function runModelToolCycle({context,state,action,parentId,identity,operator,catalog,callDecision,providerArguments={},providerKind='codex-cli',now=Date.now,deadlineAt,signal,
-  id,emit=()=>{},onEvidence=async()=>{},onModelAttempt=()=>{},reserve=()=>{},observeDecision=()=>{},waitNextMs=0}={}){
+  id,emit=()=>{},onEvidence=async()=>{},onModelAttempt=()=>{},reserve=()=>{},observeDecision=()=>{},waitNextMs=0,requireUnstagedPreview=false,requireUntouchedOwner}={}){
   need(context?.promptMetadata?.decisionMode==='model-tools'&&typeof callDecision==='function'&&typeof id==='function','Complete model-owned decision cycle required');
   const definitions=modelToolDefinitions(catalog),names=new Set(definitions.map(tool=>tool.name)),toolAudit=[],seenCalls=new Set();
   const validateArguments=createModelToolArgumentValidator(definitions);
@@ -137,6 +137,8 @@ export async function runModelToolCycle({context,state,action,parentId,identity,
   // Staging, if required by the native transport, uses this same final authored
   // pair immediately before submission; there is no extra author or branch.
   const reply=await dispatch({id:id('model_play'),op:'model-play',room:action.room,rqid:action.rqid,token:action.token,deadlineAt,expectedSource,kind:action.kind,
+    ...(requireUnstagedPreview?{requireUnstagedPreview:true}:{}),
+    ...(requireUntouchedOwner?{requireUntouchedOwner}:{}),
     actions:selected.actions});
   const result=unwrap(reply);
   const reconciliate=failed(reply)||failed(result)||result?.recovery;

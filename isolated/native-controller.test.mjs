@@ -1,9 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {EventEmitter} from 'node:events';
 import {createHash} from 'node:crypto';
 import {createRequire} from 'node:module';
 import {createNativeController} from './native-controller.mjs';
 import {createOperator} from '../showdown/operator-client.mjs';
+import {ShowdownClient,FORMAT} from '../showdown/client.mjs';
+import {AgentSession} from '../showdown/agent-session.mjs';
 import {ISOLATED_POLICY_SOURCE} from './decision-context.mjs';
 import {loadMaintainedMatchupGuidance} from './matchup-guidance.mjs';
 import {MAX_CONTEXT_BYTES} from './context-limits.mjs';
@@ -33,7 +36,7 @@ function state({preview = false,replacement = false,ots = true} = {}) {
   const action = {kind:preview ? 'preview' : replacement ? 'switch' : 'turn',room:ROOM,parentId:PARENT,rqid:4,revision:6,token:TOKEN,receivedAt:1000,actionable:true,legalActions};
   return {sessionId:SESSION,teamId:TEAM,connected:true,authenticated:true,stopped:false,revision:6,observedAt:1000,actions:[action],
     rooms:[{id:ROOM,parentId:PARENT,teamId:TEAM,ended:false},{id:PARENT,teamId:TEAM,ended:false}],search:{searching:[],games:{[ROOM]:true}},
-    controlPolicy:{pending:[{room:ROOM,rqid:4,token:TOKEN,cutoffAt:30000}]},
+    controlPolicy:{enabled:true,disposed:false,observationFault:false,pending:[{room:ROOM,rqid:4,token:TOKEN,cutoffAt:30000}]},
     boards:[{room:ROOM,parentId:PARENT,turn:1,ownSide:'p1',request:{rqid:4},field:{weather:null,terrain:null,conditions:{}},sides:[side('p1'),side('p2')],
       recentEvents:{lines:['|turn|1']},...(ots ? {opponentSheets:{p2:structuredClone(sheet)}} : {})}]};
 }
@@ -70,7 +73,7 @@ async function fixture(options = {}) {
     if (name === 'battle_turn_status' || name === 'battle_wait') {
       if(name==='battle_wait'&&options.waitResult)return options.waitResult;
       if(name==='battle_turn_status'&&options.turnResult){const value=options.turnResult(current);if(value!==undefined)return value;}
-      if(name==='battle_wait')options.beforeWait?.(current,{now:()=>time,setTime:value=>{time=value;},calls});
+      if(name==='battle_wait')await options.beforeWait?.(current,{now:()=>time,setTime:value=>{time=value;},calls});
       if(name==='battle_turn_status')options.beforeTurnRead?.(current);
       if(name==='battle_turn_status'&&current.actions[0]?.kind==='ready'&&++readyReads===2){if(options.staleReady)current.actions[0].token='e'.repeat(64);options.beforeReadyRefresh?.(current);}
       const projected=structuredClone(current);options.projectRead?.(name,projected,current);
@@ -85,7 +88,7 @@ async function fixture(options = {}) {
     }
     if (name === 'battle_stage_fallback') {
       if(options.stageUncertain){options.beforeStageError?.(current);throw Error('Fixture stage outcome unknown');}
-      options.afterStage?.(current,{calls,setTime:value=>{time=value;}});
+      await options.afterStage?.(current,{calls,setTime:value=>{time=value;}});
       if(options.stageMissing)return raw({pending:[]});
       return raw({pending:[{token:args.token,hasFallback:true,fallbackSource:'fallback',attempted:options.stageAttempted??false,cutoffAt:fixtureCutoff}]});
     }
@@ -160,6 +163,311 @@ const modelModeFixture=options=>fixture({codex:true,fastFirst:false,singleCallRe
   controllerOverrides:{decisionMode:'model-tools',codexContextMode:'session',automaticTacticalEvidence:false,...options?.controllerOverrides}});
 const modelModePick=(actions,reason='Keep the battle model’s authored pair.')=>({actions,planUpdate:{objective:'Use the model-owned final action.',preserveIds:[],nextCondition:'Observe the actual reply.'},reason});
 
+test('an unsettled named practice clock transport yields bounded attention without attempting another operator command',async()=>{
+  let settle;
+  const open=new Promise(resolve=>{settle=resolve;});
+  const f=await modelModeFixture({preview:true,cutoffDelta:30000,beforeWait:()=>open,
+    controllerOverrides:{previewClockWaitMs:450,previewClockOpponent:'partner'},callDecision:()=>assert.fail('Uncertain read must retain the operator')});
+  Object.assign(f.current,{challengeOpponent:'partner',timerPolicy:{enabled:false}});
+  Object.assign(f.current.controlPolicy,{previewPlanningMs:45000,unknownClockMs:30000,safetyMarginMs:5000});
+  try{
+    const result=await f.controller.decideNext();
+    assert.equal(result.code,'PREVIEW_CLOCK_READ_TIMEOUT');assert.equal(result.retry,false);
+    assert.equal(result.status,'controller-unavailable');assert(f.controller.pendingRead() instanceof Promise);
+    assert.equal(f.commands.at(-1).name,'battle_wait');assert(!f.calls.some(row=>row.name==='battle_choose'));
+  }finally{
+    const pending=f.controller.pendingRead();settle();await pending;
+  }
+  assert.equal(f.controller.pendingRead(),null);
+});
+
+test('named practice observes same-preview server clocks before authoring and retains original timing and ownership',async t=>{
+  const policy={previewPlanningMs:45000,unknownClockMs:30000,safetyMarginMs:5000};
+  for(const variant of ['delayed 90s','unchanged','slow transport','late notification','stale token','stale clock','terminal','older terminal','short bank','earlier native cap','already observed','timer disabled','owner changed','scope drift','reconcile'])await t.test(variant,async()=>{
+    const authored=[],order=[],waitWindows=[];let commandsAtAdmission;
+    const clockReads=commands=>commands.filter(q=>q.id.endsWith('_preview_clock')||q.id.endsWith('_preview_reconcile')).map(q=>q.id);
+    const f=await modelModeFixture({preview:true,autoReady:false,manualReady:true,cutoffDelta:30000,
+      controllerOverrides:{previewClockWaitMs:450,previewClockOpponent:'partner'},
+      async beforeWait(current,clock){
+        if(authored.length)return; // The existing post-send acknowledgment uses its own wait.
+        order.push('wait');
+        waitWindows.push(clock.calls.at(-1).args.timeoutMs);
+        const action=current.actions[0],origin=action.receivedAt;
+        if(variant==='delayed 90s'||variant==='unchanged'){
+          // Drive the actual native compact wait with a room change 46ms after
+          // admission (152ms after receipt), or let its original timeout elapse.
+          const session=Object.assign(new EventEmitter(),{revision:current.revision,turnSnapshot:()=>current});
+          const waiting=AgentSession.prototype.wait.call(session,{afterRevision:current.revision,timeoutMs:waitWindows.at(-1),format:'compact'});
+          if(variant==='delayed 90s')setTimeout(()=>{session.revision++;session.emit('change');},46);
+          await waiting;
+          assert.equal(session.listenerCount('change'),0);
+        }
+        if(variant==='slow transport')await new Promise(resolve=>setTimeout(resolve,525));
+        clock.setTime(origin+(variant==='unchanged'?450:['slow transport','late notification'].includes(variant)?650:152));
+        if(variant==='unchanged')return;
+        current.revision++;
+        if(variant==='terminal'||variant==='older terminal'){if(variant==='older terminal')current.revision-=2;finishTimeoutFixture(current);return;}
+        if(variant==='stale token'){action.token='f'.repeat(64);return;}
+        if(variant==='owner changed'){current.controller.generation++;return;}
+        if(variant==='scope drift'){current.challengeOpponent='another';return;}
+        if(variant==='timer disabled'){action.clock={source:'server-timer-disabled',observedAt:origin+152};return;}
+        action.clock={source:'server-timer-observation',rqid:action.rqid,revision:action.revision,observedAt:origin+152,deadlineAt:origin+90152};
+        if(variant==='late notification')action.clock.observedAt=origin+600;
+        if(variant==='stale clock')action.clock.rqid++;
+        if(variant==='short bank')action.clock.bankDeadlineAt=origin+18152;
+        if(variant!=='reconcile'&&variant!=='stale clock')current.controlPolicy.pending[0].cutoffAt=origin+45000;
+      },
+      beforeTurnRead(current){
+        if(variant==='reconcile'&&current.actions[0]?.clock)current.controlPolicy.pending[0].cutoffAt=current.actions[0].receivedAt+45000;
+      },
+      callDecision(input,{current,commands}){
+        commandsAtAdmission=clockReads(commands);
+        order.push('author');authored.push(input.deadlineAt);
+        // A newly received clock after model admission never reopens this decision.
+        current.actions[0].clock={source:'server-timer-observation',observedAt:current.actions[0].receivedAt+153,deadlineAt:current.actions[0].receivedAt+90153};
+        return {decision:modelModePick([{type:'team',order:[2,4,3,1]}]),telemetry:{}};
+      }});
+    const action=f.current.actions[0],origin=action.receivedAt;
+    Object.assign(f.current,{challengeOpponent:'partner',timerPolicy:{enabled:false}});
+    Object.assign(f.current.controlPolicy,policy);f.setTime(origin+106);
+    if(variant==='earlier native cap')f.current.controlPolicy.pending[0].cutoffAt=origin+18000;
+    if(variant==='already observed'){
+      action.clock={source:'server-timer-observation',observedAt:origin+10,deadlineAt:origin+60010};
+      f.current.controlPolicy.pending[0].cutoffAt=origin+45000;
+    }
+    const result=await f.controller.decideNext();
+    assert(!f.calls.some(query=>query.name==='battle_set_timer'));
+    if(['stale token','owner changed','scope drift','terminal','older terminal'].includes(variant)){
+      assert.deepEqual(authored,[]);assert.equal(f.calls.some(query=>query.name==='battle_choose'),false);
+      assert.equal(result.status,variant==='terminal'?'review-required':'controller-unavailable');return;
+    }
+    assert.equal(result.status,'submitted',JSON.stringify(result));
+    const delta={'unchanged':25000,'late notification':25000,'stale clock':25000,'timer disabled':25000,'short bank':8152,'earlier native cap':13000}[variant]??40000;
+    assert.deepEqual(authored,[origin+delta]);assert.equal(order.at(-1),'author');
+    assert.deepEqual(clockReads(f.commands),commandsAtAdmission);
+    const admission=f.events.find(event=>event.type==='preview.clock-admission');
+    assert.equal(admission.unknownCutoffAt,origin+(variant==='earlier native cap'?18000:30000));
+    assert.equal(admission.reconciled,variant==='reconcile');
+    assert.equal(admission.verifiedRequestClock,!['unchanged','stale clock','timer disabled'].includes(variant));
+    if(variant==='already observed')assert.deepEqual(order,['author']);
+    else assert(waitWindows.every(window=>window<=344));
+  });
+});
+
+// Exercise native matchmaking with server frames and pass its actual public
+// status into the same-owner recovery test. The separate transport reservation
+// must still reject new starts while this parent's child requests are usable.
+async function matchedChallengeLifecycle(acceptIncomingChallenge) {
+  const challengeOpponent='partner',account='Fixture',room=ROOM+'1',inherited=PARENT+'9';
+  const packed=Teams.pack(Teams.import(teamText)),sent=[];
+  const client=new ShowdownClient({expectedTeamHash:TEAM,challengeOpponent,acceptIncomingChallenge});
+  client.connected=true;client.authenticated=true;client.epoch=1;client.expectedUser='fixture';
+  client.ws={send:line=>sent.push(line)};client.formats='[Gen 9] Champions VGC 2026 Reg M-C (Bo3),e';
+  const games=(...ids)=>client.receive('|updatesearch|'+JSON.stringify({searching:[],games:ids.length?Object.fromEntries(ids.map(id=>[id,'format'])):null}));
+  const frame=(id,text)=>client.receive('>'+id+'\n'+text);
+  frame(inherited,'|init|battle\n|title|Fixture vs. Partner');games();
+  const session=new AgentSession(client,{username:account,packed,challengeOpponent,acceptIncomingChallenge,autoReady:false,authorizedSets:2,controllerRequired:false});
+  const checkPending=(expected)=>{
+    assert.equal(session.snapshot().searchPending,expected);
+    assert.equal(session.turnSnapshot().searchPending,expected);
+  };
+  try {
+    if(acceptIncomingChallenge)client.receive('|pm| Partner| Fixture|/challenge '+FORMAT+'|'+FORMAT+'|||');
+    const start={op:'start',confirmed:true,challengeOpponent,acceptIncomingChallenge};
+    assert.equal((await session.execute({...start,id:'first'})).ok,true);
+    checkPending(true);
+    games(inherited);frame(inherited,'|title|Fixture vs. Partner');checkPending(true);
+    games(PARENT);frame(PARENT,'|init|battle\n|title|Fixture vs. Stranger');checkPending(true);
+    frame(PARENT,'|title|Fixture vs. Partner');checkPending(false);
+    frame(PARENT,'|uhtml|game1|<a href="/'+room+'">Fixture vs. Partner</a>');
+    frame(room,'|init|battle\n|player|p1|Fixture|1|\n|player|p2|Partner|2|\n|request|'+JSON.stringify({rqid:2,teamPreview:true,side:{id:'p1',name:account,pokemon:[]}}));
+    const {search,searchPending,awaitingSet,rooms}=session.turnSnapshot();
+    assert.equal(session.turnSnapshot().actions[0]?.kind,'preview');
+    assert.equal(client.searchPending,true,'Transport reservation survives acquisition');
+    assert.equal((await session.execute({...start,id:'duplicate'})).ok,false);
+    games();checkPending(true);
+    assert.equal((await session.execute({...start,id:'transient-idle'})).ok,false);
+    games(PARENT,room);checkPending(false);
+    frame(room,'|win|Fixture');frame(PARENT,'|win|Fixture');checkPending(true);games();checkPending(false);
+    assert.equal(session.snapshot().challengeStatus,'complete');assert.equal(client.searchPending,false);
+    assert.equal(sent.filter(line=>line.startsWith('|/challenge ')||line.startsWith('|/accept ')).length,1);
+    return {search,searchPending,awaitingSet,rooms:rooms.map(({id,parentId,teamId,ended})=>({id,parentId,teamId,ended}))};
+  } finally { session.dispose(); }
+}
+
+test('same-owner recovery can author an already opened sibling preview exactly once under its original clock',async()=>{
+  const changesDuringGeneration=['staged-during-generation','reserved-during-generation'];
+  const namedVariants=['matched-incoming','matched-outgoing'];
+  for(const variant of ['open',...namedVariants,'staged',...changesDuringGeneration,'sent','attempted','same-child','other-parent','changed-owner','expired','unverified-clock','missing-sheet','ready']){
+    const requests=[];
+    const f=await modelModeFixture({manualReady:true,autoReady:false,cutoffDelta:45000,previewClockWaitMs:2000,
+      callDecision:async(request,{current})=>{
+        requests.push(request);
+        if(requests.length===1)throw Object.assign(new Error('Fixture prior child timed out'),{code:'deadline_exceeded'});
+        if(variant==='staged-during-generation')current.controlPolicy.pending[0].hasFallback=true;
+        if(variant==='reserved-during-generation')current.controlPolicy.pending[0].submissionStatus='reserved';
+        return {decision:modelModePick([{type:'team',order:[2,4,3,1]}]),telemetry:{}};
+      }});
+    const first=await f.controller.decideNext();assert.equal(first.status,'decision-unavailable',variant);
+    const prior=f.current.actions[0],receivedAt=prior.receivedAt+500;
+    const preview=state({preview:true,ots:variant!=='missing-sheet'}),action=preview.actions[0];
+    const room=variant==='same-child'?ROOM:ROOM+'1',expected={room,rqid:2,token:variant==='attempted'?prior.token:'e'.repeat(64)};
+    Object.assign(action,expected,{receivedAt,clock:{source:'server-timer-observation',observedAt:receivedAt,deadlineAt:receivedAt+90000}});
+    if(variant==='unverified-clock')delete action.clock;
+    preview.rooms[0].id=room;preview.rooms[0].parentId=variant==='other-parent'?PARENT+'1':PARENT;
+    preview.boards[0].room=room;preview.boards[0].request.rqid=expected.rqid;preview.search.games={[room]:true};
+    preview.autoReady=false;preview.controller={required:true,owner:'Fixture',generation:variant==='changed-owner'?2:1};
+    preview.controlPolicy={enabled:true,halted:true,previewPlanningMs:60000,unknownClockMs:20000,
+      pending:[{...expected,cutoffAt:receivedAt+60000,hasFallback:variant==='staged',attempted:variant==='sent'}]};
+    if(variant==='ready')action.kind='ready';
+    if(namedVariants.includes(variant))Object.assign(preview,await matchedChallengeLifecycle(variant==='matched-incoming'));
+    Object.assign(f.current,preview);f.setTime(receivedAt+(variant==='expired'?61000:21000));
+    const result=await f.controller.recoverCurrent({expectedRequest:expected});
+    if(variant==='open'||namedVariants.includes(variant)){
+      assert.equal(result.status,'submitted',JSON.stringify(result));
+      assert.equal(requests.length,2);
+      assert.notEqual(requests[0].sessionScope.gameId,requests[1].sessionScope.gameId);
+      assert.equal(requests[1].sessionScope.gameId,room);
+      assert.equal(requests[1].deadlineAt,receivedAt+40000);
+      assert.deepEqual(JSON.parse(requests[1].input).matchupSkill,MATCHUP_GUIDANCE);
+      assert.equal(JSON.parse(requests[1].input).opponentSheet.length,6);
+      assert.deepEqual(f.calls.filter(c=>c.name==='battle_choose').map(c=>c.args.actions),[[{type:'team',order:[2,4,3,1]}]]);
+    }else{
+      assert.notEqual(result.status,'submitted',variant);
+      assert.equal(requests.length,changesDuringGeneration.includes(variant)?2:1,variant);
+      assert.equal(f.calls.filter(c=>c.name==='battle_choose').length,0,variant);
+    }
+    assert.notEqual((await f.controller.recoverCurrent({expectedRequest:expected})).status,'submitted',variant);
+    const forbidden=f.calls.filter(c=>['battle_ready','battle_start'].includes(c.name)).map(c=>c.name);
+    assert.deepEqual(forbidden,[],variant);
+    assert(!f.commands.some(c=>c.id.includes('preview_clock')||c.id.includes('preview_reconcile')),variant);
+  }
+});
+
+function openRequestAfterTimeout(current, clock, {room = ROOM, kind = 'turn', rqid, token}) {
+  const next = state({preview:kind === 'preview', replacement:kind === 'switch'});
+  const expired = current.controlPolicy.pending[0] ?? current.timing.requests.at(-1);
+  const receivedAt = Math.max(clock.now(),expired.cutoffAt + 50);
+  const action = next.actions[0];
+  const revision = current.revision + 1;
+  Object.assign(action,{room,rqid,token,receivedAt,revision});
+  if (kind === 'preview') action.clock = {source:'server-timer-observation',observedAt:receivedAt,deadlineAt:receivedAt+90000};
+  next.revision = revision;
+  next.observedAt = receivedAt;
+  next.autoReady = false;
+  next.controller = structuredClone(current.controller);
+  next.boards[0].room = room;
+  next.boards[0].request.rqid = rqid;
+  next.rooms[0].id = room;
+  if (room !== current.rooms[0].id) next.rooms.push({...current.rooms[0],ended:true,result:{type:'win',winner:'Fixture'}});
+  next.search.games = {[room]:true};
+  next.timing = {requests:[{...expired,attempted:true,submissionStatus:'sent'}]};
+  next.controlPolicy = {enabled:true,halted:false,previewPlanningMs:60000,unknownClockMs:20000,
+    pending:[{room,rqid,token,cutoffAt:receivedAt+(kind === 'preview' ? 60000 : 45000)}]};
+  Object.assign(current,next);
+  clock.setTime(receivedAt);
+}
+
+function finishTimeoutFixture(current) {
+  current.actions = [];
+  current.controlPolicy.pending = [];
+  current.search.games = null;
+  for (const room of current.rooms) {
+    room.ended = true;
+    room.result = {type:'win',winner:'Fixture'};
+  }
+}
+
+test('runSet immediately authors the fresh sibling preview after a last-turn model timeout',async()=>{
+  const sibling = ROOM+'1', previewToken = 'e'.repeat(64);
+  let openedAt, dispatchMs;
+  const authored = [];
+  const f = await modelModeFixture({manualReady:true,autoReady:false,cutoffDelta:45000,
+    beforeWait(current,clock) {
+      if (openedAt === undefined) {
+        openRequestAfterTimeout(current,clock,{room:sibling,kind:'preview',rqid:2,token:previewToken});
+        openedAt = performance.now();
+      } else finishTimeoutFixture(current);
+    },
+    callDecision(input,{current,setTime}) {
+      authored.push({gameId:input.sessionScope.gameId,deadline:input.deadlineAt,receivedAt:current.actions[0].receivedAt});
+      if (authored.length === 1) {
+        setTime(input.deadlineAt);
+        throw Object.assign(new Error('Last turn timed out before any choice'),{code:'deadline_exceeded'});
+      }
+      dispatchMs = performance.now() - openedAt;
+      return {decision:modelModePick([{type:'team',order:[2,4,3,1]}]),telemetry:{}};
+    }});
+  const result = await f.controller.runSet({continueAfterModelTimeout:true,maxRequests:8});
+  assert.equal(result.status,'review-required',JSON.stringify(result));
+  assert.deepEqual(authored.map(row=>row.gameId),[ROOM,sibling]);
+  assert.equal(authored[1].deadline,authored[1].receivedAt+40000);
+  assert(dispatchMs >= 0 && dispatchMs < 1000,`fresh preview to provider: ${dispatchMs}ms`);
+  assert.deepEqual(f.calls.filter(row=>row.name==='battle_choose').map(row=>row.args.token),[previewToken]);
+  assert(!f.calls.some(row=>['battle_start','battle_ready'].includes(row.name)));
+});
+
+test('runSet survives consecutive model timeouts and authors a fresh replacement exactly once',async()=>{
+  const second = {kind:'turn',rqid:6,token:'e'.repeat(64)};
+  const third = {kind:'switch',rqid:8,token:'f'.repeat(64)};
+  const scheduled = [second,third];
+  const observed = new Map(), authors = [];
+  const f = await modelModeFixture({manualReady:true,autoReady:false,cutoffDelta:45000,
+    beforeWait(current,clock) {
+      const next = scheduled.shift();
+      if (!next) return finishTimeoutFixture(current);
+      openRequestAfterTimeout(current,clock,next);
+      observed.set(next.token,performance.now());
+    },
+    callDecision(input,{current,setTime}) {
+      const action = current.actions[0];
+      authors.push({token:action.token,elapsedMs:performance.now()-observed.get(action.token),deadline:input.deadlineAt,receivedAt:action.receivedAt});
+      if (action.kind === 'turn') {
+        setTime(input.deadlineAt);
+        throw Object.assign(new Error('Turn timed out without submitting a choice'),{code:'deadline_exceeded'});
+      }
+      const replacement = JSON.parse(input.input).legalOptions.replacementPairs[0];
+      return {decision:modelModePick(replacement),telemetry:{}};
+    }});
+  const result = await f.controller.runSet({continueAfterModelTimeout:true,maxRequests:8});
+  assert.equal(result.status,'review-required',JSON.stringify(result));
+  assert.deepEqual(authors.map(row=>row.token),[TOKEN,second.token,third.token]);
+  for (const row of authors.slice(1)) {
+    assert(row.elapsedMs >= 0 && row.elapsedMs < 1000,`fresh request to provider: ${row.elapsedMs}ms`);
+    assert.equal(row.deadline,row.receivedAt+40000);
+  }
+  assert.deepEqual(f.calls.filter(row=>row.name==='battle_choose').map(row=>row.args.token),[third.token]);
+  assert(!f.calls.some(row=>['battle_start','battle_ready'].includes(row.name)));
+});
+
+test('runSet timeout continuation refuses protected or unowned requests and leaves readiness to the manager',async()=>{
+  for (const variant of ['disabled','same-rqid','staged','reserved','changed-owner','ready','protection-during-authoring']) {
+    let reads = 0, models = 0;
+    const f = await modelModeFixture({manualReady:true,autoReady:false,cutoffDelta:45000,
+      beforeWait(current,clock) {
+        if (++reads > 1) return finishTimeoutFixture(current);
+        openRequestAfterTimeout(current,clock,{rqid:variant === 'same-rqid' ? 4 : 6,token:'e'.repeat(64)});
+        if (variant === 'staged') current.controlPolicy.pending[0].hasFallback = true;
+        if (variant === 'reserved') current.controlPolicy.pending[0].submissionStatus = 'reserved';
+        if (variant === 'changed-owner') current.controller.generation++;
+        if (variant === 'ready') endCurrentChild(current,{ready:true});
+      },
+      callDecision(input,{current,setTime}) {
+        if (++models === 1) {
+          setTime(input.deadlineAt);
+          throw Object.assign(new Error('Initial turn timed out'),{code:'deadline_exceeded'});
+        }
+        if (variant === 'protection-during-authoring') current.controlPolicy.pending[0].hasFallback = true;
+        return {decision:modelModePick(fallback),telemetry:{}};
+      }});
+    const result = await f.controller.runSet({continueAfterModelTimeout:variant !== 'disabled',maxRequests:6});
+    assert.notEqual(result.status,'submitted',variant);
+    assert.equal(models,variant === 'protection-during-authoring' ? 2 : 1,`${variant}: ${JSON.stringify(result)}`);
+    if (variant === 'disabled') assert.equal(reads,0);
+    assert(!f.calls.some(row=>['battle_start','battle_ready','battle_stage_fallback','battle_choose'].includes(row.name)),variant);
+  }
+});
+
 function endCurrentChild(current,{final=false,ready=false}={}){
   current.actions=ready?[{kind:'ready',room:PARENT,token:'9'.repeat(64)}]:[];
   current.rooms.find(row=>row.id===ROOM).ended=true;
@@ -167,6 +475,60 @@ function endCurrentChild(current,{final=false,ready=false}={}){
   current.controlPolicy={halted:false,pending:[]};
   if(final){current.rooms.find(row=>row.id===PARENT).ended=true;current.rooms.find(row=>row.id===PARENT).result={type:'win',winner:'Fixture'};current.search={searching:[],games:null};}
 }
+test('timeout continuation survives the Game 2 watchdog and 40-second wait for a short-clock Game 3 preview',async()=>{
+  const sibling=ROOM+'1', previewToken='e'.repeat(64);
+  let waitCount=0, officialEndAt, previewAt, previewOpened, dispatchMs, expired;
+  const authored=[];
+  const f=await modelModeFixture({manualReady:true,autoReady:false,cutoffDelta:45000,previewClockWaitMs:2000,
+    beforeWait(current,clock) {
+      waitCount++;
+      if(waitCount===1){
+        // The old request defaults independently, then the server ends the child.
+        expired={...current.controlPolicy.pending[0],attempted:true,submissionStatus:'sent',source:'emergency-default'};
+        officialEndAt=expired.cutoffAt+111;
+        clock.setTime(officialEndAt);
+        endCurrentChild(current);
+        current.controlPolicy={enabled:true,halted:true,observationFault:false,disposed:false,pending:[]};
+        current.timing={requests:[expired]};
+        current.revision++;
+        return;
+      }
+      if(waitCount===2||waitCount===3){
+        clock.setTime(clock.now()+20000);
+        return;
+      }
+      if(waitCount===4){
+        clock.setTime(officialEndAt+40094);
+        openRequestAfterTimeout(current,clock,{room:sibling,kind:'preview',rqid:3,token:previewToken});
+        previewOpened=performance.now();
+        previewAt=current.actions[0].receivedAt;
+        delete current.actions[0].clock;
+        current.controlPolicy.halted=true;
+        current.controlPolicy.pending[0].cutoffAt=previewAt+20000;
+        return;
+      }
+      finishTimeoutFixture(current);
+    },
+    callDecision(input,{current,setTime}) {
+      authored.push(current.actions[0].token);
+      if(authored.length===1){
+        setTime(input.deadlineAt);
+        throw Object.assign(new Error('Last Game 2 decision timed out'),{code:'deadline_exceeded'});
+      }
+      dispatchMs=performance.now()-previewOpened;
+      assert.equal(input.deadlineAt,previewAt+15000);
+      return {decision:modelModePick([{type:'team',order:[2,4,3,1]}]),telemetry:{}};
+    }});
+  const result=await f.controller.runSet({continueAfterModelTimeout:true,maxRequests:12});
+  assert.equal(result.status,'review-required',JSON.stringify(result));
+  assert.equal(previewAt-officialEndAt,40094);
+  assert.deepEqual(authored,[TOKEN,previewToken]);
+  assert(dispatchMs>=0&&dispatchMs<1000,`preview to provider: ${dispatchMs}ms`);
+  assert.deepEqual(f.calls.filter(c=>c.name==='battle_choose').map(c=>c.args.token),[previewToken]);
+  assert(!f.calls.some(c=>['battle_ready','battle_start'].includes(c.name)));
+  assert(f.commands.filter(c=>c.op==='wait-next').length>=3);
+});
+
 test('read-only background hooks preempt before current authoring and carry only speculative notes without changing the deadline or actions',async()=>{
   const hooks=[],notes={speculative:true,requiresFreshMaterialChecks:true,proposals:[{idea:'Check the new board before reusing this plan.'}]};
   const background={setMainBusy:value=>hooks.push(['busy',value]),setDecisionContext:value=>hooks.push(['context',!!value.decision]),notesFor:()=>notes};
@@ -251,7 +613,7 @@ test('model-tools outer deadline and abort races remain provider failures while 
     let original,modelSignal,models=0,resolveEntered,resolveProvider,resolveEvidence;
     const entered=new Promise(resolve=>{resolveEntered=resolve;}),providerSettled=new Promise(resolve=>{resolveProvider=resolve;}),evidenceSettled=new Promise(resolve=>{resolveEvidence=resolve;});
     const parent=new AbortController();
-    const f=await modelModeFixture({cutoffDelta:45000,maxModelMs:100,
+    const f=await modelModeFixture({manualReady:true,autoReady:false,cutoffDelta:45000,maxModelMs:100,
       evidenceSink:async value=>{if(value.phase==='decision-failed'){await new Promise(resolve=>setTimeout(resolve,40));resolveEvidence();}},
       callDecision:input=>{
         models++;original=input.deadlineAt;modelSignal=input.signal;resolveEntered();
@@ -263,15 +625,72 @@ test('model-tools outer deadline and abort races remain provider failures while 
     const pending=f.controller.decideNext({signal:parent.signal});await entered;if(cause==='aborted')parent.abort();
     const result=await pending;
     assert.equal(result.status,'decision-unavailable',JSON.stringify(result));assert.equal(result.providerFailureCode,cause);
+    assert.equal(f.controller.timeoutContinuation(),null,'An abort request alone does not prove that provider work settled');
     assert.equal(original,received+100);assert.equal(f.current.controlPolicy.pending[0].cutoffAt,cutoff);assert.equal(modelSignal.aborted,true);assert.equal(models,1);
     const failure=f.events.find(event=>event.name==='decision.provider-failed');assert(failure);
     assert.equal(failure.decisionPhase,'first');assert.equal(failure.providerKind,'codex-cli');assert.equal(failure.code,cause);
     assert.equal(f.events.some(event=>event.name==='controller.preparation-failed'),false);
     assert.equal(f.calls.some(call=>['battle_stage_fallback','battle_choose','calculate_damage','simulate_turn'].includes(call.name)),false);
     await providerSettled;await evidenceSettled;await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(Boolean(f.controller.timeoutContinuation()),cause==='deadline_exceeded','External cancellation can never grant continuation');
     assert.equal(f.calls.some(call=>['battle_stage_fallback','battle_choose'].includes(call.name)),false);
     assert.equal(f.evidence.find(event=>event.phase==='decision-failed').validation.code,'aborted');
   }
+});
+
+test('only a settled original provider deadline without a final, stage, send or evidence failure grants continuation',async()=>{
+  for(const variant of ['clean','completed-research','failed-research','early-error','late-final','uncertain-tool-cancellation','missing-evidence','staged-at-source','owner-changed','policy-disabled','policy-faulted']){
+    const f=await modelModeFixture({manualReady:true,autoReady:false,cutoffDelta:45000,
+      numericFailure:variant==='failed-research',
+      evidenceSink:async value=>{if(variant==='missing-evidence'&&value.phase==='decision-failed')throw Error('Fixture evidence unavailable');},
+      callDecision:async(request,{setTime})=>{
+        if(['completed-research','failed-research'].includes(variant)){
+          await request.modelTools.call({name:'calculate_damage',arguments:{gen:0,attacker:'Rillaboom',defender:'Incineroar',move:'Tackle'},callId:'timeout-research'});
+        }
+        if(variant!=='early-error')setTime(request.deadlineAt);
+        throw Object.assign(new Error('Fixture provider ended'),{
+          code:variant==='uncertain-tool-cancellation'?'tool_cancellation_uncertain':'deadline_exceeded',
+          telemetry:variant==='late-final'?{finalReceivedAt:request.deadlineAt,sessionTurnCompleted:true}:{}
+        });
+      }});
+    if(variant==='staged-at-source')f.current.controlPolicy.pending[0].hasFallback=true;
+    if(variant==='owner-changed')f.current.controller.generation++;
+    if(variant==='policy-disabled')f.current.controlPolicy.enabled=false;
+    if(variant==='policy-faulted')f.current.controlPolicy.observationFault=true;
+    await f.controller.decideNext();
+    const proof=f.controller.timeoutContinuation();
+    if(variant==='clean'||variant==='completed-research'){
+      assert.deepEqual(proof,{parentId:PARENT,origin:{parentId:PARENT,room:ROOM,rqid:4,token:TOKEN},owner:'Fixture',generation:1});
+      const same=await f.controller.recoverCurrent({expectedRequest:{room:ROOM,rqid:4,token:TOKEN},afterTimeout:true});
+      assert.equal(same.status,'recovery-blocked');
+    }else{
+      assert.equal(proof,null,variant);
+      if(variant==='early-error'){
+        f.setTime(f.current.actions[0].receivedAt+60000);
+        assert.equal(f.controller.timeoutContinuation(),null,'Elapsed wall time cannot turn an earlier error into a confirmed deadline');
+      }
+    }
+    assert.equal(f.calls.filter(call=>['battle_stage_fallback','battle_choose'].includes(call.name)).length,0,variant);
+  }
+});
+
+test('a deadline during native staging never grants timeout continuation',async()=>{
+  let releaseStage,stageStarted;
+  const holdingStage=new Promise(resolve=>{releaseStage=resolve;});
+  const entered=new Promise(resolve=>{stageStarted=resolve;});
+  const f=await modelModeFixture({manualReady:true,autoReady:false,cutoffDelta:45000,maxModelMs:150,
+    afterStage:async()=>{stageStarted();await holdingStage;}});
+  const decision=f.controller.decideNext();
+  try{
+    await entered;
+    const result=await decision;
+    assert.notEqual(result.status,'submitted');
+    assert.equal(f.controller.status().consumedRequests,1);
+    assert.equal(f.controller.timeoutContinuation(),null);
+  }finally{releaseStage();}
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(f.controller.timeoutContinuation(),null);
+  assert.equal(f.calls.filter(call=>call.name==='battle_stage_fallback').length,1);
 });
 
 test('model-tools failure evidence rejection preserves the provider failure and performs no choice or retry',async()=>{

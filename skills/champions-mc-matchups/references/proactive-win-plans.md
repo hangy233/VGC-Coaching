@@ -24,6 +24,13 @@ Select four as a connected plan, not four favorable individual matchups:
   fast and Trick Room modes coexist, assign the opening mode, beneficiary and
   transition condition; do not set Room or expose a fast reserve by habit.
 
+When a plausible opposing opening threatens to remove a lead before its first
+useful attack, compare two orders for the same four. What can the partner do
+while that lead switches? What can both Pokémon do if the switch-in starts
+instead and the opponent chooses targets on that board? Keep the original order
+when drawing an attack or activating an entry ability earns a useful partner
+action. At the next preview, use the observed opening if available.
+
 Before crediting a fast opening against an available opposing control setter,
 name its first useful attack if that control resolves: the actual beneficiary,
 cover or contained expiration window. Protecting the fast user or replacing it
@@ -224,6 +231,15 @@ which legal protection or switch spends each turn, and when the finisher first
 attacks. Preserve the pivot's needed HP before that sequence becomes forced.
 A sacrifice that forces the finisher back one turn early has not stalled the
 whole window. Check actual moves and Choice locks; do not invent Protect.
+
+Before repeating Protect in one slot while switching the other into the same
+spread attack, name the entrant and its first useful action. Can it survive the
+hit at its current HP? If the attack gets weaker as its user loses HP, compare
+damaging that user before it moves. Account for what can hit the partner that
+gives up Protect. When the plan depends on control expiring, identify which
+surviving foe could still attack before the returning finisher. A protected slot
+can buy a decisive turn when its exposed partner removes a threat or survives
+to reverse control.
 
 Resolve equal-priority attacks by current Speed under the control effect. A
 priority label alone supplies no cover. At expiry, recheck remaining opposing

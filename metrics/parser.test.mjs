@@ -16,8 +16,28 @@ test('blank player lifecycle events retain both identities before and after a te
   }
   const renamed = parse([...headers(), event('player', 'p2', 'Other'), event('player', 'p2', ''), event('win', 'Other')]);
   assert.equal(renamed.players.p2, 'Other'); assert.equal(renamed.outcome, 'loss');
+  assert.equal(renamed.quality.complete, false);
   const unknown = parse([event('player', 'p1', 'FixturePlayer'), event('player', 'p2', ''), event('win', 'FixturePlayer')]);
   assert.equal(unknown.players.p2, null);
+});
+
+test('private side IDs alone cannot attribute a room, and contradictory recipients cannot select a team', () => {
+  const request=(side,name)=>({type:'request',request:{active:[],side:{id:side,name,pokemon:[{ident:side+': Goli',details:'Golisopod, L50'}]}}});
+  const foe=event('player','p2','Opponent'), terminal=event('win','FixturePlayer');
+  for(const observations of [
+    [foe,request('p1','')],
+    [foe,request('p1','FixturePlayer'),request('p2','')],
+    [...headers(),request('p1','Other')],
+    [event('player','p1','FixturePlayer'),event('player','p2','Fixture Player')],
+    [event('player','p1','Other'),...headers()],
+    [foe,request('p1','FixturePlayer'),request(undefined,'FixturePlayer')],
+  ]){
+    const result=parse([...observations,terminal]);
+    assert.equal(result.ownSide,null);assert.equal(result.outcome,'unknown');
+    assert.equal(result.selectionKnown,false);assert.equal(result.quality.complete,false);
+  }
+  const clean=parse([foe,request('p1',''),request('p1','Fixture Player'),{type:'request',request:{wait:true}},terminal]);
+  assert.equal(clean.ownSide,'p1');assert.equal(clean.players.p1,'Fixture Player');assert.equal(clean.selectionKnown,true);
 });
 
 test('overlapping fragments without a history boundary remain explicitly incomplete',()=>{

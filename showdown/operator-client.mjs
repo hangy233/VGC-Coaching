@@ -12,6 +12,18 @@ import {boardDigest,digest} from '../planning/identity.mjs';
 import {timingSpan, timingEvent, timingImport, withTimingSpan, currentTimingContext, timingRequestKey} from '../observability/timing.mjs';
 import {MODEL_TOOL_NAMES,bindModelToolArguments,modelToolDefinition} from './model-owned-tools.mjs';
 
+// Recovery cannot replace prior work, including protection added while the model was thinking.
+export function recoveryProtectionConflict(state,action){
+  const rows=[action,...(state.controlPolicy?.pending??[]),...(state.pending??[]),...(state.timing?.requests??[])];
+  if(rows.some(row=>row.room===action.room&&row.rqid===action.rqid&&row.token!==undefined&&row.token!==action.token))return 'request-protection-identity-changed';
+  const safety=rows.filter(row=>row.token===action.token);
+  if(safety.some(row=>row.attempted===true||['sent','sent-not-acknowledged','uncertain','accepted','reserved','submitting','execution-observed','resolution-observed'].includes(row.submissionStatus)||
+    ['submitting','sent-awaiting-server','send-uncertain','forfeit-attempted','forfeit-send-returned','forfeit-uncertain'].includes(row.state)||
+    row.reservation===true||typeof row.reservation==='string'&&!['none','not-sent'].includes(row.reservation)))return 'existing-submission-reservation';
+  if(safety.some(row=>row.hasFallback===true||row.staged!=null&&row.staged!==false||row.fallbackSource!=null||row.state==='fallback-staged'))return 'existing-staged-fallback';
+  return null;
+}
+
 const PROJECT_ROOT = fileURLToPath(new URL('../', import.meta.url));
 // Capture once when this helper module is loaded. A later source edit cannot
 // make an older running operator claim that it adopted the changed code.
@@ -216,7 +228,7 @@ function integer(value, min, max, name) {
 export function createOperator({client, responseFile, maxSearches = 0, publish = publishResponse,
   now = Date.now, actionHelpers = defaultActions, budgetMs = 20000, readTimeoutMs = 20000,
   mutationTimeoutMs = 5000, postSetTimeoutMs = 30000, timingRecorder, onTimingFlush,
-  onState,returnAfterModelSend=false} = {}) {
+  onState,returnAfterModelSend=false,preclaimReviewIdentity} = {}) {
   if (!client || typeof client.callTool !== 'function') throw new TypeError('An MCP SDK client is required');
   if (typeof responseFile !== 'string' || !responseFile) throw new TypeError('A response file is required');
   if (typeof publish !== 'function' || typeof now !== 'function') throw new TypeError('Publisher and clock functions are required');
@@ -224,6 +236,12 @@ export function createOperator({client, responseFile, maxSearches = 0, publish =
   if (onTimingFlush !== undefined && typeof onTimingFlush !== 'function') throw new TypeError('Timing flush callback must be a function');
   if (onState !== undefined && typeof onState !== 'function') throw new TypeError('Native observation callback must be a function');
   if(typeof returnAfterModelSend!=='boolean')throw new TypeError('Post-send pondering handoff must be boolean');
+  if(preclaimReviewIdentity!==undefined&&(!plainObject(preclaimReviewIdentity)||
+    typeof preclaimReviewIdentity.sessionId!=='string'||!preclaimReviewIdentity.sessionId||
+    !TOKEN.test(preclaimReviewIdentity.teamId??'')||typeof preclaimReviewIdentity.account!=='string'||!preclaimReviewIdentity.account)){
+    throw new TypeError('Pre-claim review requires an exact session, team and account');
+  }
+  const startupIdentity=preclaimReviewIdentity&&{sessionId:preclaimReviewIdentity.sessionId,teamId:preclaimReviewIdentity.teamId,account:preclaimReviewIdentity.account};
   integer(maxSearches, 0, 100, 'maxSearches');
   integer(budgetMs, 1, 20000, 'budgetMs');
   integer(readTimeoutMs, 1, 30000, 'readTimeoutMs');
@@ -236,7 +254,7 @@ export function createOperator({client, responseFile, maxSearches = 0, publish =
   let activeContext, dispatching = false, closed = false, searchesAttempted = 0;
   const usedIds = new Set(), searchReservations = new Set(), choiceReservations = new Map(), stagedPlans = new Map(), secrets = new Set();
   const observedSheets = createObservedPlanningSheetCache();
-  let modelToolMode=false,modelToolCatalog;
+  let modelToolMode=false,modelToolCatalog,deliveredModelClockState;
   const modelAdmissions=new Map();
   let decisionPolicy={enabled:false,commitBufferMs:5000};
   const requireArmed = () => { if (!armedIdentity) throw new Error('Read-only mode: explicitly arm the expected existing session and team first'); };
@@ -267,6 +285,12 @@ export function createOperator({client, responseFile, maxSearches = 0, publish =
     }
     if (state.sessionId && Array.isArray(state.boards)) {
       currentCompact = state;
+      // Retain the native clock delivered to the author. Its eventual callback
+      // must not create its own prior observation during the final fresh read.
+      const action = state.actions?.length === 1 && state.actions[0];
+      if (modelToolMode && controllerLease && action && context &&
+          !['model-play','model-tool'].includes(context.op) && verifiedModelClock(state,action) &&
+          !verifiedModelClock(deliveredModelClockState,action)) deliveredModelClockState = state;
       if (context) context.timing.boardCapturedAt = epoch(state.observedAt) ? state.observedAt : now();
       for (const action of Array.isArray(state.actions) ? state.actions : []) {
         const request = (Array.isArray(state.timing?.requests) ? state.timing.requests : []).find(item => item.room === action.room && item.rqid === action.rqid && item.token === action.token);
@@ -361,7 +385,7 @@ export function createOperator({client, responseFile, maxSearches = 0, publish =
           }
         }
       }
-      if (ownsObservation() && ['battle_control_release', 'battle_stop'].includes(name) && succeeded(value)) {controllerLease = undefined;controllerProof=undefined;modelToolMode=false;modelToolCatalog=undefined;modelAdmissions.clear();}
+      if (ownsObservation() && ['battle_control_release', 'battle_stop'].includes(name) && succeeded(value)) {controllerLease = undefined;controllerProof=undefined;modelToolMode=false;modelToolCatalog=undefined;deliveredModelClockState=undefined;modelAdmissions.clear();}
       if(ownsObservation()&&name==='battle_withdraw_fallback'&&succeeded(value)&&body(value)?.withdrawn===true){
         const result=body(value),plan=stagedPlans.get(result.token),action=currentCompact?.actions?.find(a=>a.room===result.room&&a.rqid===result.rqid&&a.token===result.token);
         if(plan?.room===result.room&&plan.rqid===result.rqid&&action){
@@ -420,6 +444,15 @@ export function createOperator({client, responseFile, maxSearches = 0, publish =
       throw error;
     }finally{clearTimeout(timer);clearTimeout(drain);owned.abort();signal?.removeEventListener('abort',onAbort);}
   }
+  function verifiedModelClock(state,source){
+    const pending=state?.controlPolicy?.pending?.find(row=>row.token===source.token&&row.room===source.room&&row.rqid===source.rqid);
+    if(pending?.clockFreshForRequest===true&&pending.observedClockSource==='server-timer-observation'&&
+      epoch(pending.clockObservedAt)&&pending.clockObservedAt<=now()&&epoch(pending.cutoffAt))return pending;
+  }
+  function nativeModelCutoff(state,source){
+    const cutoffs=[...(state.controlPolicy?.pending??[]),...(state.timing?.requests??[])].filter(row=>row.token===source.token&&row.room===source.room&&row.rqid===source.rqid).map(row=>row.cutoffAt).filter(Number.isFinite);
+    return cutoffs.length?Math.min(...cutoffs):null;
+  }
   async function modelRequest(q,invoke,signal){
     if(!modelToolMode)throw new Error('Explicit owned model-tool-mode setup is required');
     requireOwner();
@@ -443,18 +476,27 @@ export function createOperator({client, responseFile, maxSearches = 0, publish =
       throw error;
     }
     if(!['turn','switch','preview'].includes(action.kind)||q.kind!==undefined&&q.kind!==action.kind)throw new Error('Model operation kind differs from the exact current request');
-    const cutoffs=[...(state.controlPolicy?.pending??[]),...(state.timing?.requests??[])].filter(row=>row.token===q.token&&row.room===q.room&&row.rqid===q.rqid).map(row=>row.cutoffAt).filter(Number.isFinite);
-    if(!cutoffs.length)throw new Error('Original native model request cutoff is unavailable');
-    const nativeCutoffAt=Math.min(...cutoffs),reserve=decisionPolicy.enabled?decisionPolicy.commitBufferMs:5000;
-    if(q.deadlineAt>nativeCutoffAt-reserve)throw new Error('Model operation cannot extend the original native deadline or commit reserve');
+    const nativeCutoffAt=nativeModelCutoff(state,source),reserve=decisionPolicy.enabled?decisionPolicy.commitBufferMs:5000;
+    if(nativeCutoffAt===null)throw new Error('Original native model request cutoff is unavailable');
     const boardHash=boardDigest(board,action.legalActions),legalHash=digest(action.legalActions);
     if(!plainObject(q.expectedSource)||Object.keys(q.expectedSource).length!==2||!TOKEN.test(q.expectedSource.boardHash??'')||!TOKEN.test(q.expectedSource.legalHash??'')||
       q.expectedSource.boardHash!==boardHash||q.expectedSource.legalHash!==legalHash)throw new Error('Model context source changed before the current operation');
     const sourceSha256=digest({...source,boardHash,legalHash}),admitted=modelAdmissions.get(q.token);
     if(admitted&&(admitted.sourceSha256!==sourceSha256||q.deadlineAt>admitted.deadlineAt))throw new Error('Model request source changed or its original deadline was extended');
-    if(now()>=q.deadlineAt)throw new Error('Original model deadline elapsed during source validation');
-    modelAdmissions.set(q.token,{sourceSha256,deadlineAt:q.deadlineAt});
-    return {state,action,board,source,sourceSha256,deadlineAt:q.deadlineAt,nativeCutoffAt};
+    if(q.deadlineAt>nativeCutoffAt-reserve){
+      const before=verifiedModelClock(deliveredModelClockState,source),after=verifiedModelClock(state,source);
+      if(!before||!after||after.clockObservedAt<=before.clockObservedAt||after.cutoffAt>=before.cutoffAt||
+        after.cutoffAt!==nativeCutoffAt||q.deadlineAt>nativeModelCutoff(deliveredModelClockState,source)-reserve)
+        throw new Error('Model operation cannot extend the original native deadline or commit reserve');
+      assertModelOwner(deliveredModelClockState);
+      const original=boundAction(deliveredModelClockState,source,{now});
+      if(boardDigest(original.board,original.action.legalActions)!==boardHash||digest(original.action.legalActions)!==legalHash)
+        throw new Error('Model context source changed since the original native clock');
+    }
+    const deadlineAt=Math.min(q.deadlineAt,nativeCutoffAt-reserve,admitted?.effectiveDeadlineAt??Infinity);
+    if(now()>=deadlineAt)throw new Error('Original model deadline elapsed during source validation');
+    modelAdmissions.set(q.token,{sourceSha256,deadlineAt:q.deadlineAt,effectiveDeadlineAt:deadlineAt});
+    return {state,action,board,source,sourceSha256,deadlineAt,nativeCutoffAt};
   }
 
   async function execute(q, context) {
@@ -521,13 +563,27 @@ export function createOperator({client, responseFile, maxSearches = 0, publish =
         nativeMcp:true,modelRequested:true,hostPlanning:false,privateSourceRedacted:true}};
     }
     if(q.op==='model-play'){
-      if(Object.keys(q).some(key=>!['id','op','room','rqid','token','deadlineAt','expectedSource','kind','actions','turnPlan','previewPlan','full'].includes(key)))throw new TypeError('Unsupported model final-choice field');
+      if(Object.keys(q).some(key=>!['id','op','room','rqid','token','deadlineAt','expectedSource','kind','actions','turnPlan','previewPlan','full','requireUnstagedPreview','requireUntouchedOwner'].includes(key)))throw new TypeError('Unsupported model final-choice field');
       const prepared=await modelRequest(q,invoke,context.signal);
+      if(q.requireUnstagedPreview!==undefined){
+        if(q.requireUnstagedPreview!==true||prepared.action.kind!=='preview'||stagedPlans.has(q.token)||recoveryProtectionConflict(prepared.state,prepared.action))throw new Error('Recovered preview must still be untouched');
+      }
+      if(q.requireUntouchedOwner!==undefined){
+        const expected=q.requireUntouchedOwner,actual=prepared.state.controller,protection=prepared.state.controlPolicy;
+        if(!plainObject(expected)||typeof expected.owner!=='string'||!expected.owner||
+          !Number.isSafeInteger(expected.generation)||expected.generation<1||actual?.required!==true||
+          actual.owner!==expected.owner||actual.generation!==expected.generation||protection?.enabled!==true||
+          protection.disposed===true||protection.observationFault===true||!Array.isArray(protection.pending)||
+          choiceReservations.has(q.token)||stagedPlans.has(q.token)||recoveryProtectionConflict(prepared.state,prepared.action)){
+          throw new Error('Timeout continuation requires the same controller and an untouched request');
+        }
+      }
       validateChoice({...prepared.action.legalActions,side:{...(prepared.action.legalActions.side??{}),pokemon:prepared.action.legalActions.pokemon??prepared.action.legalActions.side?.pokemon}},q.actions);
       if(q.turnPlan!==undefined){if(!['turn','switch'].includes(prepared.action.kind))throw new TypeError('Turn plan requires a turn or replacement');validateTurnPlan(q.turnPlan,{actions:q.actions});}
       if(q.previewPlan!==undefined){if(prepared.action.kind!=='preview')throw new TypeError('Preview plan requires preview');validatePreviewPlan(q.previewPlan,{actions:q.actions});}
       if(now()>=prepared.deadlineAt)throw new Error('Original model deadline elapsed before final choice');
-      const {deadlineAt,full,expectedSource,...authored}=q;
+      const {deadlineAt:requestedDeadlineAt,full,expectedSource,requireUnstagedPreview,requireUntouchedOwner,...authored}=q;
+      const deadlineAt=prepared.deadlineAt;
       const reservation={commandId:q.id,outcome:'unknown'};choiceReservations.set(q.token,reservation);lastOrigin=prepared.action;context.helper=true;
       const waitMs=Math.max(1,Math.floor(Math.min(budgetMs,deadlineAt-now())));
       const result=await modelWait(({signal:playSignal})=>actionHelpers.playNext({...helpers,q:{...authored,op:'play-next'},observed:prepared.state,budgetMs:waitMs,returnAfterSend:returnAfterModelSend,
@@ -540,7 +596,23 @@ export function createOperator({client, responseFile, maxSearches = 0, publish =
     // The owner must protect a freshly re-read request before optional work.
     // Observers stay read-only and can audit independently of the controller.
     const researchGate = async name => {
-      if (!controllerLease) return null;
+      if (!controllerLease) {
+        // Before claiming a lease the normal runner verifies stored evidence for
+        // its roster. Grant that disk read the idle budget only on a fresh,
+        // authenticated, unowned idle board for this exact startup identity.
+        if(!armedIdentity&&startupIdentity&&q.args?.teamId===startupIdentity.teamId&&
+          (name==='battle_review_status'||name==='battle_review_get')){
+          const fresh=await invoke('battle_status',{}, {timeoutMs:Math.min(readTimeoutMs,1500)});
+          const state=verifyIdentity(fresh,startupIdentity);
+          assertIdle(state);
+          if(!Array.isArray(state.actions)||!Array.isArray(state.rooms)||!state.controller||state.controller.owner||
+            state.rooms.some(room=>room.id?.startsWith('battle-')&&!room.ended)){
+            throw new Error('Pre-claim review requires the unowned idle session');
+          }
+          context.researchTimeoutMs=postSetTimeoutMs;
+        }
+        return null;
+      }
       let fresh;
       try { fresh = await invoke('battle_turn_status', {}, {timeoutMs: Math.min(readTimeoutMs, 1500)}); }
       catch { return {blocked: true, reason: 'current-request-unavailable', retry: false, requires: 'read current request before optional work'}; }
