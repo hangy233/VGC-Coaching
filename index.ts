@@ -15,9 +15,16 @@ import { fileURLToPath } from 'node:url';
 // @ts-ignore -- Node globals are intentionally not enabled project-wide.
 import process from 'node:process';
 
-const { Teams, TeamValidator } = (PS as any).default || PS;
+const { Teams } = PS;
 const gens = new Generations(Dex as any);
 const CURRENT_FORMAT = "gen9championsvgc2026regmc";
+const regMDFormats = new Set(['gen9championsvgc2026regmd', 'gen9championsvgc2026regmdbo3']);
+async function validationEngine(format: string) {
+  const baseFormat = PS.Dex.toID(format.split('@@@')[0]);
+  if (!regMDFormats.has(baseFormat)) return PS;
+  // @ts-ignore the pinned upstream source archive does not ship declarations.
+  return (await import('pokemon-showdown-regmd')).default;
+}
 const formatSchema = z.string().default(CURRENT_FORMAT)
   .describe("Showdown format ID (default: Champions VGC 2026 Regulation M-C)");
 
@@ -209,6 +216,7 @@ server.tool(
   },
   async ({ pokemon, format }) => {
     try {
+      const { Teams, TeamValidator } = await validationEngine(format);
       const team = Teams.import(pokemon);
       if (!team || team.length === 0) {
         return { content: [{ type: "text", text: "Invalid Pokémon format." }] };
@@ -234,6 +242,7 @@ server.tool(
   },
   async ({ team, format }) => {
     try {
+      const { Teams, TeamValidator } = await validationEngine(format);
       const importedTeam = Teams.import(team);
       if (!importedTeam) {
         return { content: [{ type: "text", text: "Invalid team format." }] };

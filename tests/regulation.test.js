@@ -68,6 +68,19 @@ test('an explicit previous regulation preserves its different eligibility rules'
   assert.match(result, /Rillaboom does not exist/);
 });
 
+test('M-D validators accept Heatran while M-C preserves its historical species list', async () => {
+  const heatran = set('Heatran', 'Flash Fire', 'Shuca Berry', ['Heat Wave', 'Earth Power', 'Protect']);
+  const heatranTeam = legalTeam.replace(incineroar, heatran);
+  for (const suffix of ['', 'bo3']) {
+    const mc = CURRENT_FORMAT + suffix;
+    const md = 'gen9championsvgc2026regmd' + suffix;
+    assert.match(await callTool('validate_pokemon', { pokemon: heatran, format: mc }), /Heatran does not exist/);
+    assert.match(await callTool('validate_team', { team: heatranTeam, format: mc }), /Heatran does not exist/);
+    assert.equal(await callTool('validate_pokemon', { pokemon: heatran, format: md }), `Pokémon is valid for ${md}`);
+    assert.equal(await callTool('validate_team', { team: heatranTeam, format: md }), `Team is valid for ${md}`);
+  }
+});
+
 test('the current regulation rejects restricted legendary Pokemon', async () => {
   const result = await callTool('validate_pokemon', {
     pokemon: set('Calyrex-Shadow', 'As One (Spectrier)', '', ['Astral Barrage']),

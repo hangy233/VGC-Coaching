@@ -6,7 +6,7 @@
   "type": "module",
   "scripts": {
     "test": "npm run build && node --test --test-concurrency=2 tests/*.test.js showdown/*.test.mjs metrics/*.test.mjs simulation/*.test.mjs observability/*.test.mjs planning/*.test.mjs isolated/*.test.mjs workflow/*.test.mjs packaging/agensi/*.test.mjs",
-    "prebuild": "node node_modules/pokemon-showdown/build",
+    "prebuild": "node node_modules/pokemon-showdown/build && node node_modules/pokemon-showdown-regmd/build",
     "build": "tsc",
     "start": "node dist/index.js",
     "battle:session": "node --use-env-proxy showdown/session.mjs",
@@ -41,6 +41,7 @@
     "@pkmn/stats": "^0.4.0",
     "@smogon/calc": "^0.12.0",
     "pokemon-showdown": "https://codeload.github.com/smogon/pokemon-showdown/tar.gz/a5df8274e85b0889bf2a9b3422a08b39732374fc",
+    "pokemon-showdown-regmd": "https://codeload.github.com/smogon/pokemon-showdown/tar.gz/362d3972f02ecc7a1cf69de7d4415e37754202df",
     "zod": "^4.6.5"
   },
   "devDependencies": {
