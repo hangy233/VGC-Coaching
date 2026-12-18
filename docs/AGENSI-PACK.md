@@ -1,6 +1,6 @@
 # VGC Coaching Skill Pack
 
-Package version **3.0.0** contains three coaching skills: setup and evidence
+Package version **3.1.0** contains three coaching skills: setup and evidence
 handling, Champions M-C battle planning, and Champions M-C team building.
 The pack delivers the coaching instructions directly. The local MCP server and
 live-battle runner are downloaded separately from
@@ -21,6 +21,12 @@ The shared operator documents are `docs/AGENT-STARTUP.md`,
 `docs/ARCHITECTURE.md`, `docs/SIMULATOR.md`, `showdown/AGENT-WORKFLOW.md`,
 `showdown/README.md`, `isolated/README.md`, and `metrics/README.md`.
 The generated manifest is the exact file inventory for a particular release.
+
+For an unrated Regulation M-C best-of-three with a battle partner, follow
+“Practice with a friend” in the bundled `showdown/README.md`. It covers sending
+a challenge to a named Showdown player and accepting that player's incoming
+invitation. The local runner guide in `isolated/README.md` covers qualification
+and the one-set scope.
 
 The skill folders come from the same maintained source as the GitHub checkout;
 they are not separately edited marketplace copies. Each release is a snapshot.
@@ -137,10 +143,10 @@ npm run pack:agensi
 
 The builder writes these generated artifacts under `dist/agensi/`:
 
-- `vgc-coaching-pack-v3.0.0.zip`: the uploadable three-skill pack.
-- `vgc-coaching-pack-v3.0.0.manifest.json`: source revision, file inventory and
+- `vgc-coaching-pack-v3.1.0.zip`: the uploadable three-skill pack.
+- `vgc-coaching-pack-v3.1.0.manifest.json`: source revision, file inventory and
   hashes for review.
-- `vgc-coaching-pack-v3.0.0.files.json`: the same packaged text files as
+- `vgc-coaching-pack-v3.1.0.files.json`: the same packaged text files as
   path/content records for an authenticated agent upload.
 
 Build from the reviewed release checkout. The builder copies canonical skill

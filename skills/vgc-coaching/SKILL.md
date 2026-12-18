@@ -3,7 +3,7 @@ name: vgc-coaching
 description: Analyze Pokemon VGC teams and replay history through the local VGC-Coaching MCP. Includes repository setup, evidence-based coaching and the Codex CLI live-battle workflow; route Champions M-C tactics and team construction to the maintained specialized guidance.
 license: ISC
 metadata:
-  version: "3.0.0"
+  version: "3.1.0"
 ---
 
 # VGC Coaching
@@ -42,6 +42,11 @@ current guidance through `battle_skill_read` for these tasks:
 | --- | --- |
 | Construct, refine, or audit a Champions M-C six; propose roster changes | `{"skill":"champions-mc-teambuilding"}` |
 | Choose four, plan paired actions, review a replay, or run authorized M-C BO3s | `{"skill":"champions-mc-matchups"}` |
+
+For a named Showdown practice partner, follow the qualification and one-set
+scope in the runner guide, then choose the outgoing or incoming challenge
+procedure for that opponent. [Runner guide](../../isolated/README.md) ·
+[Practice with a friend](../../showdown/README.md#practice-with-a-friend)
 
 For an audit or history-based advice, also read
 [the evidence workflow](references/evidence-workflow.md). It is self-contained

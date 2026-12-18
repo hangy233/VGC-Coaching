@@ -8,7 +8,7 @@ import { promisify } from 'node:util';
 
 const execute = promisify(execFile);
 const defaultRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
-export const PACKAGE_VERSION = '3.0.0';
+export const PACKAGE_VERSION = '3.1.0';
 export const REPOSITORY = 'https://github.com/hangy233/VGC-Coaching';
 export const SKILL_FILES = Object.freeze({
   'vgc-coaching': ['SKILL.md', 'references/evidence-workflow.md', 'references/setup.md'],

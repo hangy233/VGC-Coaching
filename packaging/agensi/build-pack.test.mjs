@@ -78,7 +78,7 @@ test('ZIP, manifest and upload files round-trip complete canonical skills and sh
   const files = readStoredZip(archiveBytes);
   const manifest = JSON.parse(await readFile(result.manifestPath, 'utf8'));
   const upload = JSON.parse(await readFile(result.uploadPath, 'utf8'));
-  assert.equal(PACKAGE_VERSION, '3.0.0');
+  assert.equal(PACKAGE_VERSION, '3.1.0');
   assert.equal(files.size, result.fileCount);
   assert.equal([...files.keys()].filter(filename => filename.endsWith('/SKILL.md')).length, 3);
   assert.equal(result.archiveSha256, hash(archiveBytes));
@@ -255,5 +255,5 @@ test('rejects an output junction before overwriting external files', async t => 
   try { await symlink(target, output, process.platform === 'win32' ? 'junction' : 'dir'); }
   catch (error) { if (['EPERM', 'EACCES', 'ENOSYS'].includes(error.code)) return t.skip('Directory link permission unavailable'); throw error; }
   await assert.rejects(build({ outputDir: output }), /Output path cannot contain symlinks or junctions/);
-  await assert.rejects(lstat(path.join(target, 'vgc-coaching-pack-v3.0.0.zip')), { code: 'ENOENT' });
+  await assert.rejects(lstat(path.join(target, 'vgc-coaching-pack-v3.1.0.zip')), { code: 'ENOENT' });
 });
